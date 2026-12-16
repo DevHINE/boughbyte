@@ -1,4 +1,5 @@
 pub mod charts;
+pub mod feedback;
 pub mod status_bar;
 pub mod text;
 pub mod theme;
@@ -10,6 +11,7 @@ pub mod update_banner;
 use crate::ui::charts::{
     ChartsAction, show_extensions_tab, show_file_ages_tab, show_top_files_tab,
 };
+use crate::ui::feedback::{AppDiagnostics, FeedbackAction, FeedbackModalState};
 use crate::ui::status_bar::{CacheStatus, StatusBarAction, show_status_bar};
 use crate::ui::text::{install_unicode_fallback_fonts, shape_for_display};
 use crate::ui::theme::{
@@ -142,9 +144,12 @@ impl AppSettings {
     pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
     pub const MIN_WINDOW_SIZE: [f32; 2] = [920.0, 580.0];
     pub const MAX_WINDOW_SIZE: [f32; 2] = [3840.0, 2160.0];
-    pub const MIN_UI_ZOOM: f32 = 0.75;
-    pub const MAX_UI_ZOOM: f32 = 1.75;
-    pub const UI_ZOOM_STEP: f32 = 0.10;
+    pub const MIN_UI_ZOOM: f32 = 0.80;
+    pub const MAX_UI_ZOOM: f32 = 1.50;
+    pub const UI_ZOOM_KEY_STEP: f32 = 0.05;
+    pub const UI_ZOOM_WHEEL_STEP: f32 = 0.04;
+    pub const UI_ZOOM_WHEEL_THRESHOLD: f32 = 120.0;
+    pub const UI_ZOOM_MAX_WHEEL_STEPS_PER_FRAME: i32 = 2;
 
     pub fn settings_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("BoughByte").join("settings.json"))
@@ -355,6 +360,35 @@ fn smooth_counter(
     }
 }
 
+/// Accumulates Ctrl+Wheel / trackpad zoom scroll units against a heavy threshold
+/// (`AppSettings::UI_ZOOM_WHEEL_THRESHOLD`) so light touches never cause runaway zooming.
+/// Resets immediately when `keep_accum` is false (e.g. `Ctrl` released) or when scroll
+/// direction reverses. Returns discrete zoom steps clamped to `±UI_ZOOM_MAX_WHEEL_STEPS_PER_FRAME`.
+pub(crate) fn accumulate_zoom_scroll(accum: &mut f32, delta_units: f32, keep_accum: bool) -> i32 {
+    if !keep_accum || !accum.is_finite() {
+        *accum = 0.0;
+    }
+    if !delta_units.is_finite() || delta_units.abs() < 1e-4 {
+        return 0;
+    }
+    if *accum != 0.0 && accum.signum() != delta_units.signum() {
+        *accum = 0.0;
+    }
+    *accum += delta_units;
+    let threshold = AppSettings::UI_ZOOM_WHEEL_THRESHOLD;
+    let raw_steps = (*accum / threshold).trunc() as i32;
+    if raw_steps == 0 {
+        return 0;
+    }
+    let clamped_steps = raw_steps.clamp(
+        -AppSettings::UI_ZOOM_MAX_WHEEL_STEPS_PER_FRAME,
+        AppSettings::UI_ZOOM_MAX_WHEEL_STEPS_PER_FRAME,
+    );
+    *accum -= raw_steps as f32 * threshold;
+    *accum = accum.clamp(-threshold * 0.5, threshold * 0.5);
+    clamped_steps
+}
+
 pub struct BoughByteApp {
     settings: AppSettings,
     drives: Vec<DriveInfo>,
@@ -379,6 +413,7 @@ pub struct BoughByteApp {
 
     show_admin_modal: bool,
     admin_modal_remember: bool,
+    feedback_modal: FeedbackModalState,
 
     update_status: UpdateStatus,
     update_banner: UpdateBannerState,
@@ -388,6 +423,7 @@ pub struct BoughByteApp {
     theme_applied: Option<ThemeMode>,
     pending_settings_save_at: Option<Instant>,
     last_observed_window_size: Option<[f32; 2]>,
+    zoom_scroll_accum: f32,
 }
 
 impl BoughByteApp {
@@ -448,6 +484,7 @@ impl BoughByteApp {
             context_menu_rx: None,
             show_admin_modal,
             admin_modal_remember: false,
+            feedback_modal: FeedbackModalState::default(),
             update_status: UpdateStatus::Idle,
             update_banner: UpdateBannerState::default(),
             update_rx: None,
@@ -455,6 +492,7 @@ impl BoughByteApp {
             theme_applied: None,
             pending_settings_save_at: None,
             last_observed_window_size: initial_window_size,
+            zoom_scroll_accum: 0.0,
         };
 
         if app.settings.auto_check_updates {
@@ -568,7 +606,7 @@ impl BoughByteApp {
         if changed {
             self.settings.ui_zoom = clamped;
             ctx.set_zoom_factor(clamped);
-            self.save_settings_now();
+            self.mark_settings_dirty();
         }
         if changed || force_toast {
             self.show_toast(format!("Zoom {:.0}%", clamped * 100.0), false);
@@ -1851,49 +1889,100 @@ impl eframe::App for BoughByteApp {
             .clone();
 
         // Global keyboard shortcuts: Ctrl+F focuses filter, F5 refreshes scan, Ctrl+/-/0 & Ctrl+Wheel zoom
-        let focus_filter = !self.show_admin_modal
-            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
-        let trigger_refresh = !self.show_admin_modal && ctx.input(|i| i.key_pressed(egui::Key::F5));
+        let modal_open = self.show_admin_modal || self.feedback_modal.open;
+        let focus_filter =
+            !modal_open && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
+        let trigger_refresh = !modal_open && ctx.input(|i| i.key_pressed(egui::Key::F5));
         if trigger_refresh && self.active_scan.is_none() {
             self.refresh_current_target();
         }
-        let (zoom_in, zoom_out, zoom_reset, wheel_zoom) = if !self.show_admin_modal {
-            ctx.input(|i| {
-                let zin = i.modifiers.ctrl
-                    && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals));
-                let zout = i.modifiers.ctrl && i.key_pressed(egui::Key::Minus);
-                let zres = i.modifiers.ctrl && i.key_pressed(egui::Key::Num0);
-                let zd = i.zoom_delta();
-                let w = if (zd - 1.0).abs() > 0.001 {
-                    if zd > 1.0 { 1i8 } else { -1i8 }
-                } else if i.modifiers.ctrl && i.raw_scroll_delta.y.abs() > 0.5 {
-                    if i.raw_scroll_delta.y > 0.0 {
-                        1i8
-                    } else {
-                        -1i8
+        let (zoom_in, zoom_out, zoom_reset, ctrl_held, had_pinch, wheel_delta_units) =
+            if !modal_open {
+                ctx.input_mut(|i| {
+                    let ctrl = i.modifiers.ctrl;
+                    let mut zin = false;
+                    let mut zout = false;
+                    let mut zres = false;
+                    let mut wheel_units = 0.0_f32;
+                    let mut pinch = false;
+
+                    for ev in &i.events {
+                        match ev {
+                            egui::Event::MouseWheel {
+                                unit,
+                                delta,
+                                modifiers,
+                            } if modifiers.ctrl || ctrl => {
+                                wheel_units += match unit {
+                                    egui::MouseWheelUnit::Point => delta.y,
+                                    egui::MouseWheelUnit::Line => delta.y * 40.0,
+                                    egui::MouseWheelUnit::Page => delta.y * 120.0,
+                                };
+                            }
+                            egui::Event::Zoom(factor)
+                                if factor.is_finite()
+                                    && *factor > 0.0
+                                    && (*factor - 1.0).abs() > 1e-4 =>
+                            {
+                                wheel_units += factor.ln() * 300.0;
+                                pinch = true;
+                            }
+                            egui::Event::Key {
+                                key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } if modifiers.ctrl => match key {
+                                egui::Key::Plus | egui::Key::Equals => zin = true,
+                                egui::Key::Minus => zout = true,
+                                egui::Key::Num0 => zres = true,
+                                _ => {}
+                            },
+                            _ => {}
+                        }
                     }
-                } else {
-                    0i8
-                };
-                (zin, zout, zres, w)
-            })
-        } else {
-            (false, false, false, 0)
-        };
+
+                    // Consume scroll deltas while Ctrl is held so TreeView and other ScrollAreas
+                    // never scroll simultaneously with Ctrl+Wheel zooming.
+                    if ctrl {
+                        i.smooth_scroll_delta = Vec2::ZERO;
+                        i.raw_scroll_delta = Vec2::ZERO;
+                    }
+
+                    (zin, zout, zres, ctrl, pinch, wheel_units)
+                })
+            } else {
+                self.zoom_scroll_accum = 0.0;
+                (false, false, false, false, false, 0.0)
+            };
+
+        let wheel_steps = accumulate_zoom_scroll(
+            &mut self.zoom_scroll_accum,
+            wheel_delta_units,
+            ctrl_held || had_pinch,
+        );
+
         if zoom_reset {
+            self.zoom_scroll_accum = 0.0;
             self.set_ui_zoom(ctx, 1.0, true);
-        } else if zoom_in || wheel_zoom > 0 {
+        } else if zoom_in {
+            self.zoom_scroll_accum = 0.0;
             self.set_ui_zoom(
                 ctx,
-                self.settings.ui_zoom + AppSettings::UI_ZOOM_STEP,
+                self.settings.ui_zoom + AppSettings::UI_ZOOM_KEY_STEP,
                 false,
             );
-        } else if zoom_out || wheel_zoom < 0 {
+        } else if zoom_out {
+            self.zoom_scroll_accum = 0.0;
             self.set_ui_zoom(
                 ctx,
-                self.settings.ui_zoom - AppSettings::UI_ZOOM_STEP,
+                self.settings.ui_zoom - AppSettings::UI_ZOOM_KEY_STEP,
                 false,
             );
+        } else if wheel_steps != 0 {
+            let delta = wheel_steps as f32 * AppSettings::UI_ZOOM_WHEEL_STEP;
+            self.set_ui_zoom(ctx, self.settings.ui_zoom + delta, false);
         }
 
         let is_scanning = self.active_scan.is_some();
@@ -2019,6 +2108,7 @@ impl eframe::App for BoughByteApp {
                 self.show_toast("Column widths reset to defaults.", false);
             }
             ToolbarAction::SetUiZoom(z) => {
+                self.zoom_scroll_accum = 0.0;
                 self.set_ui_zoom(ctx, z, (z - 1.0).abs() < 0.005);
             }
             ToolbarAction::SetEnableScanCache(enabled) => {
@@ -2089,6 +2179,7 @@ impl eframe::App for BoughByteApp {
             }
             ToolbarAction::ExportCsv => self.export_tree(false),
             ToolbarAction::ExportJson => self.export_tree(true),
+            ToolbarAction::OpenFeedback => self.feedback_modal.open_fresh(),
             ToolbarAction::CheckUpdates => self.start_update_check(true),
             ToolbarAction::ClearFilter => {
                 self.filter_text.clear();
@@ -2296,89 +2387,122 @@ impl eframe::App for BoughByteApp {
                     .fill(palette.bg_header)
                     .inner_margin(Margin::symmetric(8, 0))
                     .show(&mut right_ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_height(28.0);
-                        ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for tab in RightTab::ALL {
-                                let active = tab == self.right_tab;
-                                let (t_rect, t_resp) = ui.allocate_exact_size(
-                                    Vec2::new(
-                                        match tab {
-                                            RightTab::TopFiles => 96.0,
-                                            RightTab::Extensions => 82.0,
-                                            _ => 72.0,
-                                        },
-                                        28.0,
-                                    ),
-                                    Sense::click(),
-                                );
-                                if active {
-                                    ui.painter().rect_filled(
-                                        t_rect,
-                                        CornerRadius::ZERO,
-                                        palette.bg_panel,
-                                    );
-                                    ui.painter().rect_filled(
-                                        Rect::from_min_max(
-                                            Pos2::new(t_rect.left(), t_rect.bottom() - 2.0),
-                                            t_rect.max,
-                                        ),
-                                        CornerRadius::ZERO,
-                                        palette.accent,
-                                    );
-                                } else if t_resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        t_rect,
-                                        CornerRadius::ZERO,
-                                        palette.bg_row_hover,
-                                    );
-                                }
-                                ui.painter().text(
-                                    t_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    tab.label(),
-                                    egui::FontId::proportional(12.0),
-                                    if active {
-                                        palette.accent
-                                    } else {
-                                        palette.text_secondary
-                                    },
-                                );
-                                if t_resp.clicked() {
-                                    right_tab_clicked = Some(tab);
-                                }
-                            }
+                        let tab_avail_w = ui.available_width().max(1.0);
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(tab_avail_w, 28.0), Sense::hover());
+                        let close_w = 24.0;
+                        let tab_gap = 6.0;
+                        let tabs_w = (tab_avail_w - close_w - tab_gap).max(40.0);
+                        let tabs_rect =
+                            Rect::from_min_size(bar_rect.min, Vec2::new(tabs_w, bar_rect.height()));
+                        let close_area_rect = Rect::from_min_size(
+                            Pos2::new(bar_rect.right() - close_w, bar_rect.top()),
+                            Vec2::new(close_w, bar_rect.height()),
+                        );
 
-                            // Far-right crisp Close (`×`) button to hide Analysis Panel
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (close_rect, close_resp) =
-                                    ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-                                if close_resp.hovered() {
-                                    ui.painter().rect_filled(
-                                        close_rect,
-                                        CornerRadius::same(5),
-                                        palette.bg_row_hover,
-                                    );
+                        let compact_tabs = tabs_w < 332.0;
+                        let mut tabs_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(tabs_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        tabs_ui.set_clip_rect(tabs_rect.intersect(ui.clip_rect()));
+                        tabs_ui.spacing_mut().item_spacing.x = 2.0;
+
+                        let tab_widths = if compact_tabs {
+                            let base = [60.0_f32, 72.0, 62.0, 48.0];
+                            let sum: f32 = base.iter().sum::<f32>() + 6.0;
+                            let scale = (tabs_w / sum).min(1.0);
+                            base.map(|w| (w * scale).max(38.0))
+                        } else {
+                            [72.0, 82.0, 96.0, 72.0]
+                        };
+
+                        for (idx, tab) in RightTab::ALL.iter().copied().enumerate() {
+                            let active = tab == self.right_tab;
+                            let label = if compact_tabs {
+                                match tab {
+                                    RightTab::Treemap => "Treemap",
+                                    RightTab::Extensions => "Extensions",
+                                    RightTab::TopFiles => "Top 100",
+                                    RightTab::FileAges => "Ages",
                                 }
-                                draw_close_icon(
-                                    ui.painter(),
-                                    close_rect.center(),
-                                    4.0,
-                                    if close_resp.hovered() {
-                                        palette.text_primary
-                                    } else {
-                                        palette.text_muted
-                                    },
+                            } else {
+                                tab.label()
+                            };
+                            let (t_rect, t_resp) = tabs_ui.allocate_exact_size(
+                                Vec2::new(tab_widths[idx], 28.0),
+                                Sense::click(),
+                            );
+                            if active {
+                                tabs_ui.painter().rect_filled(
+                                    t_rect,
+                                    CornerRadius::ZERO,
+                                    palette.bg_panel,
                                 );
-                                if close_resp
-                                    .on_hover_text("Hide Analysis Panel (re-open from View menu)")
-                                    .clicked()
-                                {
-                                    hide_right_panel_clicked = true;
-                                }
-                            });
-                        });
+                                tabs_ui.painter().rect_filled(
+                                    Rect::from_min_max(
+                                        Pos2::new(t_rect.left(), t_rect.bottom() - 2.0),
+                                        t_rect.max,
+                                    ),
+                                    CornerRadius::ZERO,
+                                    palette.accent,
+                                );
+                            } else if t_resp.hovered() {
+                                tabs_ui.painter().rect_filled(
+                                    t_rect,
+                                    CornerRadius::ZERO,
+                                    palette.bg_row_hover,
+                                );
+                            }
+                            tabs_ui.painter().text(
+                                t_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::proportional(if compact_tabs { 11.4 } else { 12.0 }),
+                                if active {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                },
+                            );
+                            if t_resp.on_hover_text(tab.label()).clicked() {
+                                right_tab_clicked = Some(tab);
+                            }
+                        }
+
+                        // Far-right crisp Close (`×`) button in strictly disjoint rect
+                        let mut close_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(close_area_rect)
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        close_ui.set_clip_rect(close_area_rect.intersect(ui.clip_rect()));
+                        let (close_rect, close_resp) =
+                            close_ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                        if close_resp.hovered() {
+                            close_ui.painter().rect_filled(
+                                close_rect,
+                                CornerRadius::same(5),
+                                palette.bg_row_hover,
+                            );
+                        }
+                        draw_close_icon(
+                            close_ui.painter(),
+                            close_rect.center(),
+                            4.0,
+                            if close_resp.hovered() {
+                                palette.text_primary
+                            } else {
+                                palette.text_muted
+                            },
+                        );
+                        if close_resp
+                            .on_hover_text("Hide Analysis Panel (re-open from View menu)")
+                            .clicked()
+                        {
+                            hide_right_panel_clicked = true;
+                        }
                     });
 
                 let (tab_line, _) = right_ui.allocate_exact_size(
@@ -2542,8 +2666,28 @@ impl eframe::App for BoughByteApp {
             ChartsAction::ShowNativeContextMenu(id) => self.open_native_context_menu(id),
         }
 
-        // Overlays: Startup Admin Modal & Toast
+        // Overlays: Startup Admin Modal, Feedback Modal & Toast
         self.render_admin_startup_modal(ctx, &palette);
+        let feedback_action = self.feedback_modal.show(
+            ctx,
+            &palette,
+            AppDiagnostics {
+                version: CURRENT_VERSION,
+                is_elevated: self.is_elevated,
+                ui_zoom: self.settings.ui_zoom,
+            },
+        );
+        match feedback_action {
+            FeedbackAction::None => {}
+            FeedbackAction::SubmittedGithub(url) => {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+                self.show_toast("Opened feedback form on GitHub", false);
+            }
+            FeedbackAction::CopiedText(report) => {
+                ctx.copy_text(report);
+                self.show_toast("Copied feedback text to clipboard", false);
+            }
+        }
         self.render_toast(ctx, &palette);
 
         // Request full 60fps smooth frames while scanning OR while any counter/row animation
@@ -2812,5 +2956,55 @@ mod tests {
         }
         assert_eq!(last, (10_000, 500, 1_000_000_000));
         assert!(!c.is_animating());
+    }
+
+    #[test]
+    fn zoom_scroll_accumulator_requires_heavy_threshold_and_clamps_cleanly() {
+        let mut accum = 0.0_f32;
+
+        // Light precision-touchpad movements below 120.0 threshold must NOT zoom.
+        assert_eq!(accumulate_zoom_scroll(&mut accum, 30.0, true), 0);
+        assert_eq!(accumulate_zoom_scroll(&mut accum, 45.0, true), 0);
+        assert_eq!(accumulate_zoom_scroll(&mut accum, 40.0, true), 0);
+        assert!((accum - 115.0).abs() < 1e-4);
+
+        // Crossing 120.0 emits exactly 1 step (+0.04) and retains small remainder (5.0).
+        assert_eq!(accumulate_zoom_scroll(&mut accum, 10.0, true), 1);
+        assert!((accum - 5.0).abs() < 1e-4);
+
+        // Releasing Ctrl immediately resets leftover accumulator to 0.0.
+        assert_eq!(accumulate_zoom_scroll(&mut accum, 0.0, false), 0);
+        assert_eq!(accum, 0.0);
+
+        // Standard single mouse wheel notch (120.0 units) emits exactly +1 step (+4%).
+        assert_eq!(accumulate_zoom_scroll(&mut accum, 120.0, true), 1);
+        let z1 = AppSettings::clamp_ui_zoom(1.0 + AppSettings::UI_ZOOM_WHEEL_STEP);
+        assert!((z1 - 1.04).abs() < 1e-6);
+
+        // Reversing scroll direction resets opposite-sign inertia immediately.
+        assert_eq!(accumulate_zoom_scroll(&mut accum, 90.0, true), 0);
+        assert_eq!(accumulate_zoom_scroll(&mut accum, -60.0, true), 0);
+        assert!((accum - (-60.0)).abs() < 1e-4);
+        assert_eq!(accumulate_zoom_scroll(&mut accum, -65.0, true), -1);
+
+        // Violent single-frame flick is capped to ±2 steps (±8%) so zoom never teleports.
+        accum = 0.0;
+        assert_eq!(
+            accumulate_zoom_scroll(&mut accum, 900.0, true),
+            AppSettings::UI_ZOOM_MAX_WHEEL_STEPS_PER_FRAME
+        );
+        assert_eq!(
+            accumulate_zoom_scroll(&mut accum, -900.0, true),
+            -AppSettings::UI_ZOOM_MAX_WHEEL_STEPS_PER_FRAME
+        );
+
+        // Key step (5%) and clamping bounds (0.80..=1.50) round cleanly to 2 decimals.
+        assert_eq!(AppSettings::MIN_UI_ZOOM, 0.80);
+        assert_eq!(AppSettings::MAX_UI_ZOOM, 1.50);
+        assert_eq!(AppSettings::UI_ZOOM_KEY_STEP, 0.05);
+        assert_eq!(AppSettings::clamp_ui_zoom(0.75), 0.80);
+        assert_eq!(AppSettings::clamp_ui_zoom(1.75), 1.50);
+        assert_eq!(AppSettings::clamp_ui_zoom(1.0 + 0.05), 1.05);
+        assert_eq!(AppSettings::clamp_ui_zoom(1.0400001), 1.04);
     }
 }

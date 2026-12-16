@@ -1,10 +1,10 @@
-use crate::ui::RightTab;
 use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
     Palette, ThemeMode, draw_close_icon, draw_progress_bar, draw_search_icon, draw_shield_icon,
     toolbar_divider, truncate_middle,
 };
 use crate::ui::tree_view::VisibleColumns;
+use crate::ui::{AppSettings, RightTab};
 use boughbyte::model::{
     DisplayMode, DriveInfo, ProgressSnapshot, SizeUnit, format_bytes, format_count,
 };
@@ -40,6 +40,7 @@ pub enum ToolbarAction {
     SetAlwaysRunAsAdmin(bool),
     ExportCsv,
     ExportJson,
+    OpenFeedback,
     CheckUpdates,
     ClearFilter,
 }
@@ -70,6 +71,52 @@ pub struct ToolbarState<'a> {
     pub update_status: &'a UpdateStatus,
 }
 
+/// Computes how many drive chips fit inline in Row 1's left cluster and whether an overflow
+/// `"Drives"` / `"+N"` dropdown button should be rendered.
+pub(crate) fn compute_drive_chip_layout(
+    left_w: f32,
+    fixed_w: f32,
+    drive_count: usize,
+    chip_step_w: f32,
+    overflow_btn_w: f32,
+) -> (usize, bool) {
+    if drive_count == 0 {
+        return (0, false);
+    }
+    let max_inline = drive_count.min(4);
+    if drive_count <= 4 && fixed_w + (drive_count as f32) * chip_step_w <= left_w {
+        return (drive_count, false);
+    }
+    let avail_for_chips = (left_w - fixed_w - overflow_btn_w).max(0.0);
+    let fit = (avail_for_chips / chip_step_w).floor().max(0.0) as usize;
+    let inline = fit.min(max_inline).min(drive_count.saturating_sub(1));
+    (inline, true)
+}
+
+/// Computes Row 2's fluid Search/Filter box width (`210.0` at `>= 960px`, smoothly shrinking
+/// down to `120.0` as logical width tightens under zoom).
+pub(crate) fn compute_search_box_width(avail_w: f32) -> f32 {
+    if avail_w >= 960.0 {
+        210.0
+    } else {
+        let t = ((avail_w - 600.0) / (960.0 - 600.0)).clamp(0.0, 1.0);
+        120.0 + t * (210.0 - 120.0)
+    }
+}
+
+/// Computes strictly disjoint left & right rects for a toolbar row with a guaranteed gap.
+pub(crate) fn split_disjoint_row(row_rect: Rect, right_w: f32, gap: f32) -> (Rect, Rect) {
+    let total_w = row_rect.width().max(1.0);
+    let clamped_right = right_w.min((total_w - gap - 80.0).max(80.0)).min(total_w);
+    let left_w = (total_w - clamped_right - gap).max(0.0);
+    let left_rect = Rect::from_min_size(row_rect.min, Vec2::new(left_w, row_rect.height()));
+    let right_rect = Rect::from_min_size(
+        Pos2::new(row_rect.right() - clamped_right, row_rect.top()),
+        Vec2::new(clamped_right, row_rect.height()),
+    );
+    (left_rect, right_rect)
+}
+
 pub fn show_toolbar(
     ui: &mut Ui,
     palette: &Palette,
@@ -78,142 +125,204 @@ pub fn show_toolbar(
 ) -> ToolbarAction {
     let mut action = ToolbarAction::None;
 
-    // Row 1: Top Header / Action Bar
+    // Row 1: Top Header / Action Bar (strictly disjoint clipped left & right clusters)
     Frame::NONE
         .fill(palette.bg_toolbar)
         .inner_margin(Margin::symmetric(12, 7))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            let avail_w = ui.available_width().max(1.0);
+            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 28.0), Sense::hover());
 
-                // Brand emblem + wordmark
-                draw_brand_mark(ui, state.logo_tex, palette);
-                toolbar_divider(ui, palette, 22.0);
+            let compact_admin = avail_w < 1050.0;
+            let admin_w = if state.is_elevated || compact_admin {
+                68.0
+            } else {
+                108.0
+            };
+            let upd_w = if matches!(state.update_status, UpdateStatus::Checking) {
+                86.0
+            } else {
+                66.0
+            };
+            let feedback_w = 72.0;
+            let view_w = 54.0;
+            let right_w = view_w + 6.0 + feedback_w + 6.0 + admin_w + 6.0 + upd_w;
+            let (left_rect, right_rect) = split_disjoint_row(row_rect, right_w, 10.0);
 
-                // All Disks (This PC) chip right before individual drive chips
-                if !state.drives.is_empty()
-                    && all_disks_chip_button(ui, state.is_all_disks, state.drives.len(), palette)
-                {
-                    action = ToolbarAction::ScanAllDisks;
-                }
+            // ── Left Cluster (disjoint + clipped) ──
+            let left_w = left_rect.width();
+            let sp = if left_w < 680.0 { 5.0 } else { 6.0 };
+            let compact_brand = left_w < 540.0;
+            let brand_w = if compact_brand { 24.0 } else { 102.0 };
+            let all_disks_w = if !state.drives.is_empty() {
+                72.0 + sp
+            } else {
+                0.0
+            };
+            let recent_w = if !state.recent_paths.is_empty() {
+                58.0 + sp
+            } else {
+                0.0
+            };
+            let scan_btn_w = if state.is_scanning { 56.0 } else { 66.0 };
+            let fixed_left_w =
+                brand_w + sp + 7.0 + sp + all_disks_w + 74.0 + sp + recent_w + 7.0 + sp + scan_btn_w;
+            let (inline_count, show_drive_overflow) = compute_drive_chip_layout(
+                left_w,
+                fixed_left_w,
+                state.drives.len(),
+                62.0 + sp,
+                58.0 + sp,
+            );
 
-                // Drive chips (up to 4 inline; overflow in Drives dropdown)
-                let inline_count = state.drives.len().min(4);
-                for drive in &state.drives[..inline_count] {
-                    let is_active = !state.is_all_disks
-                        && state
-                            .current_target
-                            .map(|p| {
-                                p.to_string_lossy()
-                                    .eq_ignore_ascii_case(&drive.path.to_string_lossy())
-                            })
-                            .unwrap_or(false);
-                    if drive_chip_button(ui, drive, is_active, palette) {
-                        action = ToolbarAction::StartScan(drive.path.clone());
-                    }
-                }
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+            left_ui.spacing_mut().item_spacing.x = sp;
 
-                if state.drives.len() > inline_count {
-                    ui.menu_button(
-                        RichText::new(format!("+{} Drives", state.drives.len() - inline_count))
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                        |ui| {
-                            ui.set_min_width(220.0);
-                            for drive in &state.drives[inline_count..] {
-                                let label = if drive.label.is_empty() {
-                                    format!(
-                                        "{} ({} free / {})",
-                                        drive.path.display(),
-                                        format_bytes(drive.free_bytes, SizeUnit::Auto),
-                                        format_bytes(drive.total_bytes, SizeUnit::Auto)
-                                    )
-                                } else {
-                                    format!(
-                                        "{} {} ({} free)",
-                                        drive.path.display(),
-                                        shape_for_display(&drive.label),
-                                        format_bytes(drive.free_bytes, SizeUnit::Auto)
-                                    )
-                                };
-                                if ui.button(label).clicked() {
-                                    action = ToolbarAction::StartScan(drive.path.clone());
-                                    ui.close_menu();
-                                }
-                            }
-                        },
-                    );
-                }
+            // Brand emblem + wordmark (or compact icon-only when ultra-tight)
+            draw_brand_mark(&mut left_ui, state.logo_tex, palette, compact_brand);
+            toolbar_divider(&mut left_ui, palette, 22.0);
 
-                // Browse...
-                let browse_btn = egui::Button::new(
-                    RichText::new("Browse...")
-                        .size(12.2)
-                        .color(palette.text_primary),
+            // All Disks (This PC) chip right before individual drive chips
+            if !state.drives.is_empty()
+                && all_disks_chip_button(
+                    &mut left_ui,
+                    state.is_all_disks,
+                    state.drives.len(),
+                    palette,
                 )
-                .fill(palette.bg_elevated)
-                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            {
+                action = ToolbarAction::ScanAllDisks;
+            }
+
+            // Responsive inline drive chips
+            for drive in &state.drives[..inline_count] {
+                let is_active = !state.is_all_disks
+                    && state
+                        .current_target
+                        .map(|p| {
+                            p.to_string_lossy()
+                                .eq_ignore_ascii_case(&drive.path.to_string_lossy())
+                        })
+                        .unwrap_or(false);
+                if drive_chip_button(&mut left_ui, drive, is_active, palette) {
+                    action = ToolbarAction::StartScan(drive.path.clone());
+                }
+            }
+
+            // Overflow dropdown ("Drives" if 0 inline, else "+N")
+            if show_drive_overflow && inline_count < state.drives.len() {
+                let overflow_label = if inline_count == 0 {
+                    "Drives".to_string()
+                } else {
+                    format!("+{}", state.drives.len() - inline_count)
+                };
+                left_ui.menu_button(
+                    RichText::new(overflow_label)
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                    |ui| {
+                        ui.set_min_width(220.0);
+                        for drive in &state.drives[inline_count..] {
+                            let label = if drive.label.is_empty() {
+                                format!(
+                                    "{} ({} free / {})",
+                                    drive.path.display(),
+                                    format_bytes(drive.free_bytes, SizeUnit::Auto),
+                                    format_bytes(drive.total_bytes, SizeUnit::Auto)
+                                )
+                            } else {
+                                format!(
+                                    "{} {} ({} free)",
+                                    drive.path.display(),
+                                    shape_for_display(&drive.label),
+                                    format_bytes(drive.free_bytes, SizeUnit::Auto)
+                                )
+                            };
+                            if ui.button(label).clicked() {
+                                action = ToolbarAction::StartScan(drive.path.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    },
+                );
+            }
+
+            // Browse...
+            let browse_btn = egui::Button::new(
+                RichText::new("Browse...")
+                    .size(12.2)
+                    .color(palette.text_primary),
+            )
+            .fill(palette.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 26.0));
+            if left_ui
+                .add(browse_btn)
+                .on_hover_text("Choose any folder or network path to analyze")
+                .clicked()
+            {
+                action = ToolbarAction::BrowseFolder;
+            }
+
+            // Recent paths dropdown
+            if !state.recent_paths.is_empty() {
+                left_ui.menu_button(
+                    RichText::new("Recent")
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                    |ui| {
+                        ui.set_min_width(260.0);
+                        for path_str in state.recent_paths {
+                            let display = truncate_middle(path_str, 48);
+                            let shaped_display = shape_for_display(&display);
+                            let shaped_full = shape_for_display(path_str);
+                            if ui
+                                .button(shaped_display.as_ref())
+                                .on_hover_text(shaped_full.as_ref())
+                                .clicked()
+                            {
+                                action = ToolbarAction::StartScan(PathBuf::from(path_str));
+                                ui.close_menu();
+                            }
+                        }
+                    },
+                );
+            }
+
+            toolbar_divider(&mut left_ui, palette, 22.0);
+
+            // Refresh / Scan / Stop + optional live streaming telemetry when room permits
+            if state.is_scanning {
+                let stop_btn = egui::Button::new(
+                    RichText::new("Stop")
+                        .strong()
+                        .size(12.0)
+                        .color(Color32::WHITE),
+                )
+                .fill(palette.danger)
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(6))
-                .min_size(Vec2::new(0.0, 26.0));
-                if ui
-                    .add(browse_btn)
-                    .on_hover_text("Choose any folder or network path to analyze")
+                .min_size(Vec2::new(56.0, 26.0));
+                if left_ui
+                    .add(stop_btn)
+                    .on_hover_text("Stop the active scan")
                     .clicked()
                 {
-                    action = ToolbarAction::BrowseFolder;
+                    action = ToolbarAction::StopScan;
                 }
 
-                // Recent paths dropdown
-                if !state.recent_paths.is_empty() {
-                    ui.menu_button(
-                        RichText::new("Recent")
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                        |ui| {
-                            ui.set_min_width(260.0);
-                            for path_str in state.recent_paths {
-                                let display = truncate_middle(path_str, 48);
-                                let shaped_display = shape_for_display(&display);
-                                let shaped_full = shape_for_display(path_str);
-                                if ui
-                                    .button(shaped_display.as_ref())
-                                    .on_hover_text(shaped_full.as_ref())
-                                    .clicked()
-                                {
-                                    action = ToolbarAction::StartScan(PathBuf::from(path_str));
-                                    ui.close_menu();
-                                }
-                            }
-                        },
-                    );
-                }
-
-                toolbar_divider(ui, palette, 22.0);
-
-                // Refresh / Scan / Stop + live streaming telemetry
-                if state.is_scanning {
-                    let stop_btn = egui::Button::new(
-                        RichText::new("Stop")
-                            .strong()
-                            .size(12.0)
-                            .color(Color32::WHITE),
-                    )
-                    .fill(palette.danger)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(56.0, 26.0));
-                    if ui
-                        .add(stop_btn)
-                        .on_hover_text("Stop the active scan")
-                        .clicked()
-                    {
-                        action = ToolbarAction::StopScan;
-                    }
-
-                    if let Some(snap) = state.progress {
-                        ui.add_space(4.0);
-                        ui.label(
+                if let Some(snap) = state.progress
+                    && left_ui.available_width() >= 140.0
+                {
+                    left_ui.add_space(4.0);
+                    left_ui.add(
+                        egui::Label::new(
                             RichText::new(format!(
                                 "{} files  •  {} folders  •  {}",
                                 format_count(snap.files_scanned),
@@ -223,323 +332,372 @@ pub fn show_toolbar(
                             .monospace()
                             .size(11.5)
                             .color(palette.accent),
-                        );
-                    }
-                } else {
-                    let label = if state.has_tree { "Refresh" } else { "Scan" };
-                    let enabled = state.current_target.is_some() || state.is_all_disks;
-                    let scan_btn = egui::Button::new(
-                        RichText::new(label)
-                            .strong()
-                            .size(12.0)
-                            .color(if enabled {
-                                palette.accent_btn_fg
-                            } else {
-                                palette.text_muted
-                            }),
-                    )
-                    .fill(if enabled {
-                        palette.accent_btn_bg
-                    } else {
-                        palette.bg_elevated
-                    })
-                    .stroke(if enabled {
-                        Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.35))
-                    } else {
-                        Stroke::new(1.0_f32, palette.border_subtle)
-                    })
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(66.0, 26.0));
-                    if ui
-                        .add_enabled(enabled, scan_btn)
-                        .on_hover_text("Rescan current target (F5)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::RefreshScan;
-                    }
+                        )
+                        .truncate(),
+                    );
                 }
+            } else {
+                let label = if state.has_tree { "Refresh" } else { "Scan" };
+                let enabled = state.current_target.is_some() || state.is_all_disks;
+                let scan_btn = egui::Button::new(
+                    RichText::new(label)
+                        .strong()
+                        .size(12.0)
+                        .color(if enabled {
+                            palette.accent_btn_fg
+                        } else {
+                            palette.text_muted
+                        }),
+                )
+                .fill(if enabled {
+                    palette.accent_btn_bg
+                } else {
+                    palette.bg_elevated
+                })
+                .stroke(if enabled {
+                    Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.35))
+                } else {
+                    Stroke::new(1.0_f32, palette.border_subtle)
+                })
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(66.0, 26.0));
+                if left_ui
+                    .add_enabled(enabled, scan_btn)
+                    .on_hover_text("Rescan current target (F5)")
+                    .clicked()
+                {
+                    action = ToolbarAction::RefreshScan;
+                }
+            }
 
-                // Right-aligned cluster (visual L->R: [View] [Run as Admin / Admin] [Updates])
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+            // ── Right Cluster (strictly disjoint + clipped; L->R: [View] [Admin] [Updates]) ──
+            let mut right_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            right_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+            right_ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Updates indicator
-                    let has_update = matches!(state.update_status, UpdateStatus::Available(_));
-                    let checking = matches!(state.update_status, UpdateStatus::Checking);
-                    let upd_text = if checking { "Checking..." } else { "Updates" };
-                    let upd_btn = egui::Button::new(
-                        RichText::new(upd_text)
-                            .size(12.0)
-                            .color(if has_update {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            }),
-                    )
-                    .fill(palette.bg_elevated)
-                    .stroke(Stroke::new(
+            // Updates indicator
+            let has_update = matches!(state.update_status, UpdateStatus::Available(_));
+            let checking = matches!(state.update_status, UpdateStatus::Checking);
+            let upd_text = if checking { "Checking..." } else { "Updates" };
+            let upd_btn = egui::Button::new(
+                RichText::new(upd_text)
+                    .size(12.0)
+                    .color(if has_update {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    }),
+            )
+            .fill(palette.bg_elevated)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if has_update {
+                    palette.accent.gamma_multiply(0.75)
+                } else {
+                    palette.border_subtle
+                },
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 26.0));
+            let upd_resp = right_ui
+                .add_enabled(!checking, upd_btn)
+                .on_hover_text("Check GitHub Releases for BoughByte updates");
+            if has_update {
+                let dot_pos = Pos2::new(upd_resp.rect.right() - 4.5, upd_resp.rect.top() + 4.5);
+                right_ui
+                    .painter()
+                    .circle_filled(dot_pos, 3.0, palette.accent);
+            }
+            if upd_resp.clicked() {
+                action = ToolbarAction::CheckUpdates;
+            }
+
+            // Run as Admin button (compact "Admin" when narrow/zoomed) OR elevated Admin pill
+            if !state.is_elevated {
+                let (a_rect, a_resp) =
+                    right_ui.allocate_exact_size(Vec2::new(admin_w, 26.0), Sense::click());
+                let bg = if a_resp.hovered() {
+                    palette.bg_row_hover
+                } else {
+                    palette.bg_elevated
+                };
+                right_ui
+                    .painter()
+                    .rect_filled(a_rect, CornerRadius::same(6), bg);
+                right_ui.painter().rect_stroke(
+                    a_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(
                         1.0_f32,
-                        if has_update {
-                            palette.accent.gamma_multiply(0.75)
+                        if a_resp.hovered() {
+                            palette.warning.gamma_multiply(0.8)
                         } else {
                             palette.border_subtle
                         },
-                    ))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(0.0, 26.0));
-                    let upd_resp = ui
-                        .add_enabled(!checking, upd_btn)
-                        .on_hover_text("Check GitHub Releases for BoughByte updates");
-                    if has_update {
-                        let dot_pos =
-                            Pos2::new(upd_resp.rect.right() - 4.5, upd_resp.rect.top() + 4.5);
-                        ui.painter().circle_filled(dot_pos, 3.0, palette.accent);
-                    }
-                    if upd_resp.clicked() {
-                        action = ToolbarAction::CheckUpdates;
-                    }
+                    ),
+                    StrokeKind::Inside,
+                );
+                draw_shield_icon(
+                    right_ui.painter(),
+                    Pos2::new(a_rect.left() + 13.0, a_rect.center().y),
+                    palette.warning,
+                );
+                right_ui.painter().text(
+                    Pos2::new(a_rect.left() + 25.0, a_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    if compact_admin { "Admin" } else { "Run as Admin" },
+                    egui::FontId::proportional(11.8),
+                    palette.text_secondary,
+                );
+                if a_resp
+                    .on_hover_text(
+                        "Restart elevated to unlock direct NTFS MFT scanning & read protected folders",
+                    )
+                    .clicked()
+                {
+                    action = ToolbarAction::RunAsAdmin;
+                }
+            } else {
+                let (rect, resp) =
+                    right_ui.allocate_exact_size(Vec2::new(68.0, 26.0), Sense::hover());
+                right_ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    palette.success.gamma_multiply(0.14),
+                );
+                right_ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0_f32, palette.success.gamma_multiply(0.42)),
+                    StrokeKind::Inside,
+                );
+                draw_shield_icon(
+                    right_ui.painter(),
+                    Pos2::new(rect.left() + 13.0, rect.center().y),
+                    palette.success,
+                );
+                right_ui.painter().text(
+                    Pos2::new(rect.left() + 24.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Admin",
+                    egui::FontId::proportional(11.8),
+                    palette.success,
+                );
+                resp.on_hover_text(
+                    "Running with Administrator privileges (Direct NTFS MFT enabled)",
+                );
+            }
 
-                    // Run as Admin button OR subtle Admin pill when elevated
-                    if !state.is_elevated {
-                        let (a_rect, a_resp) =
-                            ui.allocate_exact_size(Vec2::new(108.0, 26.0), Sense::click());
-                        let bg = if a_resp.hovered() {
-                            palette.bg_row_hover
-                        } else {
-                            palette.bg_elevated
-                        };
-                        ui.painter().rect_filled(a_rect, CornerRadius::same(6), bg);
-                        ui.painter().rect_stroke(
-                            a_rect,
-                            CornerRadius::same(6),
-                            Stroke::new(
-                                1.0_f32,
-                                if a_resp.hovered() {
-                                    palette.warning.gamma_multiply(0.8)
-                                } else {
-                                    palette.border_subtle
-                                },
-                            ),
-                            StrokeKind::Inside,
-                        );
-                        draw_shield_icon(
-                            ui.painter(),
-                            Pos2::new(a_rect.left() + 14.0, a_rect.center().y),
-                            palette.warning,
-                        );
-                        ui.painter().text(
-                            Pos2::new(a_rect.left() + 26.0, a_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            "Run as Admin",
-                            egui::FontId::proportional(11.8),
-                            palette.text_secondary,
-                        );
-                        if a_resp
-                            .on_hover_text(
-                                "Restart elevated to unlock direct NTFS MFT scanning & read protected folders",
-                            )
-                            .clicked()
-                        {
-                            action = ToolbarAction::RunAsAdmin;
-                        }
-                    } else {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(68.0, 26.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(6),
-                            palette.success.gamma_multiply(0.14),
-                        );
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(6),
-                            Stroke::new(1.0_f32, palette.success.gamma_multiply(0.42)),
-                            StrokeKind::Inside,
-                        );
-                        draw_shield_icon(
-                            ui.painter(),
-                            Pos2::new(rect.left() + 13.0, rect.center().y),
-                            palette.success,
-                        );
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 24.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            "Admin",
-                            egui::FontId::proportional(11.8),
-                            palette.success,
-                        );
-                        resp.on_hover_text(
-                            "Running with Administrator privileges (Direct NTFS MFT enabled)",
-                        );
-                    }
+            // Feedback modal button (right-to-left placement -> visually between View and Admin)
+            let feedback_btn = egui::Button::new(
+                RichText::new("Feedback")
+                    .size(12.0)
+                    .color(palette.text_secondary),
+            )
+            .fill(palette.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 26.0));
+            if right_ui
+                .add(feedback_btn)
+                .on_hover_text("Report a bug or suggest a feature for BoughByte")
+                .clicked()
+            {
+                action = ToolbarAction::OpenFeedback;
+            }
 
-                    // View Dropdown Menu (Panels, Columns, Display, Windows Integration)
-                    if let Some(view_act) = show_view_menu(ui, palette, state) {
-                        action = view_act;
-                    }
-                });
-            });
+            // View Dropdown Menu (Panels, Columns, Display, Windows Integration)
+            if let Some(view_act) = show_view_menu(&mut right_ui, palette, state) {
+                action = view_act;
+            }
         });
 
     draw_hairline(ui, palette.border_subtle);
 
-    // Row 2: Compact Controls Strip (Quick Mode selector, Export, Search/Filter)
+    // Row 2: Compact Controls Strip (strictly disjoint clipped left controls + right Search/Filter)
     Frame::NONE
         .fill(palette.bg_subbar)
         .inner_margin(Margin::symmetric(12, 5))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            let avail_w = ui.available_width().max(1.0);
+            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::hover());
 
-                // Quick Mode segmented pill bar
-                Frame::NONE
-                    .fill(palette.bg_canvas)
-                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::same(2))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for mode in DisplayMode::ALL {
-                                let active = mode == state.display_mode;
-                                if mode_pill_btn(ui, mode.label(), active, palette) {
-                                    action = ToolbarAction::SetDisplayMode(mode);
-                                }
+            let search_w = compute_search_box_width(avail_w);
+            let (left_rect, right_rect) = split_disjoint_row(row_rect, search_w, 12.0);
+
+            // ── Left Cluster: Mode pills + Export + truncated Current Path ──
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(left_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+            left_ui.spacing_mut().item_spacing.x = 6.0;
+
+            // Quick Mode segmented pill bar
+            Frame::NONE
+                .fill(palette.bg_canvas)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::same(2))
+                .show(&mut left_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for mode in DisplayMode::ALL {
+                            let active = mode == state.display_mode;
+                            if mode_pill_btn(ui, mode.label(), active, palette) {
+                                action = ToolbarAction::SetDisplayMode(mode);
                             }
-                        });
+                        }
                     });
-
-                toolbar_divider(ui, palette, 18.0);
-
-                // Export menu
-                ui.add_enabled_ui(state.has_tree, |ui| {
-                    ui.menu_button(
-                        RichText::new("Export").size(12.0).color(if state.has_tree {
-                            palette.text_secondary
-                        } else {
-                            palette.text_muted
-                        }),
-                        |ui| {
-                            ui.set_min_width(160.0);
-                            if ui.button("Export as CSV...").clicked() {
-                                action = ToolbarAction::ExportCsv;
-                                ui.close_menu();
-                            }
-                            if ui.button("Export as JSON...").clicked() {
-                                action = ToolbarAction::ExportJson;
-                                ui.close_menu();
-                            }
-                        },
-                    );
                 });
 
-                // Subtle current path indicator in remaining middle space (when scanning or loaded)
-                let target_display: Option<String> = if state.is_all_disks {
-                    Some(format!("This PC ({} Drives)", state.drives.len()))
-                } else {
-                    state
-                        .current_target
-                        .map(|t| t.to_string_lossy().to_string())
-                };
-                if let Some(target_str) = target_display {
-                    let avail = ui.available_width();
-                    if avail > 320.0 {
-                        toolbar_divider(ui, palette, 18.0);
-                        let max_chars = ((avail - 280.0) / 6.5).clamp(16.0, 68.0) as usize;
-                        let truncated = truncate_middle(&target_str, max_chars);
-                        let shaped_short = shape_for_display(&truncated);
-                        let shaped_full = shape_for_display(&target_str);
-                        ui.label(
-                            RichText::new(shaped_short.as_ref())
-                                .size(11.5)
-                                .color(palette.text_muted),
+            toolbar_divider(&mut left_ui, palette, 18.0);
+
+            // Export menu
+            left_ui.add_enabled_ui(state.has_tree, |ui| {
+                ui.menu_button(
+                    RichText::new("Export").size(12.0).color(if state.has_tree {
+                        palette.text_secondary
+                    } else {
+                        palette.text_muted
+                    }),
+                    |ui| {
+                        ui.set_min_width(160.0);
+                        if ui.button("Export as CSV...").clicked() {
+                            action = ToolbarAction::ExportCsv;
+                            ui.close_menu();
+                        }
+                        if ui.button("Export as JSON...").clicked() {
+                            action = ToolbarAction::ExportJson;
+                            ui.close_menu();
+                        }
+                    },
+                );
+            });
+
+            // Subtle current path indicator in remaining left space (only if >= 80px remains)
+            let target_display: Option<String> = if state.is_all_disks {
+                Some(format!("This PC ({} Drives)", state.drives.len()))
+            } else {
+                state
+                    .current_target
+                    .map(|t| t.to_string_lossy().to_string())
+            };
+            if let Some(target_str) = target_display {
+                let remaining_w = left_ui.available_width();
+                if remaining_w >= 80.0 {
+                    toolbar_divider(&mut left_ui, palette, 18.0);
+                    let max_chars = ((remaining_w - 16.0) / 6.2).clamp(12.0, 72.0) as usize;
+                    let truncated = truncate_middle(&target_str, max_chars);
+                    let shaped_short = shape_for_display(&truncated);
+                    let shaped_full = shape_for_display(&target_str);
+                    left_ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(shaped_short.as_ref())
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            )
+                            .truncate(),
                         )
                         .on_hover_text(shaped_full.as_ref());
-                    }
                 }
+            }
 
-                // Right-aligned Search / Filter box
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let has_filter = !filter_text.is_empty();
+            // ── Right Cluster: Fluid Search / Filter box (disjoint + clipped) ──
+            let mut right_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            right_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+            let has_filter = !filter_text.is_empty();
 
-                    Frame::NONE
-                        .fill(palette.bg_input)
-                        .stroke(Stroke::new(
-                            1.0_f32,
+            Frame::NONE
+                .fill(palette.bg_input)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if has_filter {
+                        palette.accent.gamma_multiply(0.75)
+                    } else {
+                        palette.border_subtle
+                    },
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(7, 2))
+                .show(&mut right_ui, |ui| {
+                    let inner_w = (right_rect.width() - 14.0).max(60.0);
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (icon_r, _) =
+                            ui.allocate_exact_size(Vec2::new(13.0, 18.0), Sense::hover());
+                        draw_search_icon(
+                            ui.painter(),
+                            icon_r.center(),
                             if has_filter {
-                                palette.accent.gamma_multiply(0.75)
+                                palette.accent
                             } else {
-                                palette.border_subtle
+                                palette.text_muted
                             },
-                        ))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(7, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let (icon_r, _) =
-                                    ui.allocate_exact_size(Vec2::new(13.0, 18.0), Sense::hover());
-                                draw_search_icon(
-                                    ui.painter(),
-                                    icon_r.center(),
-                                    if has_filter {
-                                        palette.accent
-                                    } else {
-                                        palette.text_muted
-                                    },
+                        );
+
+                        let clear_w = if has_filter { 21.0 } else { 0.0 };
+                        let input_w = (inner_w - 13.0 - 5.0 - clear_w).max(40.0);
+                        let hint = if right_rect.width() < 175.0 {
+                            "Filter... (Ctrl+F)"
+                        } else {
+                            "Search / Filter... (Ctrl+F)"
+                        };
+
+                        let filter_id = Id::new("toolbar_filter_input");
+                        let edit = egui::TextEdit::singleline(filter_text)
+                            .id(filter_id)
+                            .frame(false)
+                            .hint_text(RichText::new(hint).size(12.0).color(palette.text_muted))
+                            .desired_width(input_w);
+                        let resp = ui.add(edit);
+                        if state.focus_filter {
+                            resp.request_focus();
+                        }
+                        if resp.has_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            && has_filter
+                        {
+                            action = ToolbarAction::ClearFilter;
+                        }
+
+                        if has_filter {
+                            let (clr_r, clr_resp) =
+                                ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::click());
+                            if clr_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    clr_r,
+                                    CornerRadius::same(4),
+                                    palette.bg_row_hover,
                                 );
-
-                                let filter_id = Id::new("toolbar_filter_input");
-                                let edit = egui::TextEdit::singleline(filter_text)
-                                    .id(filter_id)
-                                    .frame(false)
-                                    .hint_text(
-                                        RichText::new("Search / Filter... (Ctrl+F)")
-                                            .size(12.0)
-                                            .color(palette.text_muted),
-                                    )
-                                    .desired_width(190.0);
-                                let resp = ui.add(edit);
-                                if state.focus_filter {
-                                    resp.request_focus();
-                                }
-                                if resp.has_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
-                                    && has_filter
-                                {
-                                    action = ToolbarAction::ClearFilter;
-                                }
-
-                                if has_filter {
-                                    let (clr_r, clr_resp) = ui
-                                        .allocate_exact_size(Vec2::new(16.0, 16.0), Sense::click());
-                                    if clr_resp.hovered() {
-                                        ui.painter().rect_filled(
-                                            clr_r,
-                                            CornerRadius::same(4),
-                                            palette.bg_row_hover,
-                                        );
-                                    }
-                                    draw_close_icon(
-                                        ui.painter(),
-                                        clr_r.center(),
-                                        3.2,
-                                        if clr_resp.hovered() {
-                                            palette.text_primary
-                                        } else {
-                                            palette.text_muted
-                                        },
-                                    );
-                                    if clr_resp.on_hover_text("Clear filter (Esc)").clicked() {
-                                        action = ToolbarAction::ClearFilter;
-                                    }
-                                }
-                            });
-                        });
+                            }
+                            draw_close_icon(
+                                ui.painter(),
+                                clr_r.center(),
+                                3.2,
+                                if clr_resp.hovered() {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                },
+                            );
+                            if clr_resp.on_hover_text("Clear filter (Esc)").clicked() {
+                                action = ToolbarAction::ClearFilter;
+                            }
+                        }
+                    });
                 });
-            });
         });
 
     draw_hairline(ui, palette.border_subtle);
@@ -690,11 +848,13 @@ fn show_view_menu(
                 .corner_radius(CornerRadius::same(5))
                 .min_size(Vec2::new(24.0, 21.0));
                 if ui
-                    .add_enabled(state.ui_zoom > 0.75 + 0.005, minus_btn)
+                    .add_enabled(state.ui_zoom > AppSettings::MIN_UI_ZOOM + 0.005, minus_btn)
                     .on_hover_text("Zoom Out (Ctrl+-)")
                     .clicked()
                 {
-                    action = Some(ToolbarAction::SetUiZoom(state.ui_zoom - 0.10));
+                    action = Some(ToolbarAction::SetUiZoom(
+                        state.ui_zoom - AppSettings::UI_ZOOM_KEY_STEP,
+                    ));
                 }
 
                 let pct_btn = egui::Button::new(
@@ -730,11 +890,13 @@ fn show_view_menu(
                 .corner_radius(CornerRadius::same(5))
                 .min_size(Vec2::new(24.0, 21.0));
                 if ui
-                    .add_enabled(state.ui_zoom < 1.75 - 0.005, plus_btn)
+                    .add_enabled(state.ui_zoom < AppSettings::MAX_UI_ZOOM - 0.005, plus_btn)
                     .on_hover_text("Zoom In (Ctrl++)")
                     .clicked()
                 {
-                    action = Some(ToolbarAction::SetUiZoom(state.ui_zoom + 0.10));
+                    action = Some(ToolbarAction::SetUiZoom(
+                        state.ui_zoom + AppSettings::UI_ZOOM_KEY_STEP,
+                    ));
                 }
             });
 
@@ -836,8 +998,14 @@ fn menu_section_header(ui: &mut Ui, title: &str, palette: &Palette) {
     );
 }
 
-fn draw_brand_mark(ui: &mut Ui, logo_tex: Option<&egui::TextureHandle>, palette: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(102.0, 26.0), Sense::hover());
+fn draw_brand_mark(
+    ui: &mut Ui,
+    logo_tex: Option<&egui::TextureHandle>,
+    palette: &Palette,
+    compact_icon_only: bool,
+) {
+    let width = if compact_icon_only { 24.0 } else { 102.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
     let icon_rect = Rect::from_min_size(
         Pos2::new(rect.left(), rect.center().y - 11.0),
         Vec2::new(22.0, 22.0),
@@ -853,13 +1021,17 @@ fn draw_brand_mark(ui: &mut Ui, logo_tex: Option<&egui::TextureHandle>, palette:
         ui.painter()
             .rect_filled(icon_rect, CornerRadius::same(5), palette.accent);
     }
-    ui.painter().text(
-        Pos2::new(icon_rect.right() + 7.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        "BoughByte",
-        egui::FontId::proportional(14.0),
-        palette.text_primary,
-    );
+    if compact_icon_only {
+        resp.on_hover_text("BoughByte Disk Space Analyzer");
+    } else {
+        ui.painter().text(
+            Pos2::new(icon_rect.right() + 7.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "BoughByte",
+            egui::FontId::proportional(14.0),
+            palette.text_primary,
+        );
+    }
 }
 
 fn all_disks_chip_button(ui: &mut Ui, active: bool, drive_count: usize, palette: &Palette) -> bool {
@@ -1036,4 +1208,67 @@ fn mode_pill_btn(ui: &mut Ui, label: &str, active: bool, palette: &Palette) -> b
 fn draw_hairline(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::ZERO, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_rows_remain_disjoint_across_all_widths_and_zooms() {
+        for win_w in [920.0_f32, 1024.0, 1280.0, 1440.0, 1920.0] {
+            for zoom in [0.80_f32, 1.0, 1.25, 1.45, 1.50] {
+                let avail_w = (win_w / zoom - 24.0).max(240.0);
+                let row_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(avail_w, 28.0));
+
+                // Row 1 disjoint check (View + Feedback + Admin + Updates)
+                let compact_admin = avail_w < 1050.0;
+                let admin_w = if compact_admin { 68.0 } else { 108.0 };
+                let right_w = 54.0 + 6.0 + 72.0 + 6.0 + admin_w + 6.0 + 66.0;
+                let (l1, r1) = split_disjoint_row(row_rect, right_w, 10.0);
+                assert!(
+                    l1.right() + 9.9 <= r1.left(),
+                    "Row 1 overlap at win_w={win_w} zoom={zoom}: left={l1:?} right={r1:?}"
+                );
+
+                // Row 2 disjoint check
+                let search_w = compute_search_box_width(avail_w);
+                assert!((120.0..=210.0).contains(&search_w));
+                let (l2, r2) = split_disjoint_row(row_rect, search_w, 12.0);
+                assert!(
+                    l2.right() + 11.9 <= r2.left(),
+                    "Row 2 overlap at win_w={win_w} zoom={zoom}: left={l2:?} right={r2:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drive_chip_layout_overflows_cleanly_as_width_shrinks() {
+        // Plenty of room for 3 drives: all 3 inline, no overflow button.
+        assert_eq!(
+            compute_drive_chip_layout(720.0, 400.0, 3, 68.0, 64.0),
+            (3, false)
+        );
+        // Tighter width at ~145% zoom with 4 drives: shows 2 inline + "+2" overflow.
+        assert_eq!(
+            compute_drive_chip_layout(620.0, 410.0, 4, 68.0, 64.0),
+            (2, true)
+        );
+        // Very tight width: collapses all drives into a single "Drives" dropdown.
+        assert_eq!(
+            compute_drive_chip_layout(450.0, 400.0, 3, 68.0, 64.0),
+            (0, true)
+        );
+        // More than 4 drives always caps inline at <= 4 with overflow dropdown.
+        assert_eq!(
+            compute_drive_chip_layout(1200.0, 400.0, 6, 68.0, 64.0),
+            (4, true)
+        );
+        // Zero drives renders nothing.
+        assert_eq!(
+            compute_drive_chip_layout(800.0, 400.0, 0, 68.0, 64.0),
+            (0, false)
+        );
+    }
 }
