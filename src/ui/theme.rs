@@ -121,6 +121,9 @@ pub struct Palette {
     pub badge_win32_bg: Color32,
     pub badge_win32_fg: Color32,
     pub badge_win32_border: Color32,
+    pub badge_amber_bg: Color32,
+    pub badge_amber_fg: Color32,
+    pub badge_amber_border: Color32,
 
     pub treemap_header_bg: Color32,
     pub treemap_header_hover: Color32,
@@ -172,6 +175,9 @@ impl Palette {
                 badge_win32_bg: Color32::from_rgb(16, 45, 68),
                 badge_win32_fg: Color32::from_rgb(125, 211, 252),
                 badge_win32_border: Color32::from_rgb(38, 102, 145),
+                badge_amber_bg: Color32::from_rgb(56, 40, 14),
+                badge_amber_fg: Color32::from_rgb(252, 211, 77),
+                badge_amber_border: Color32::from_rgb(146, 102, 24),
 
                 treemap_header_bg: Color32::from_rgb(28, 34, 44),
                 treemap_header_hover: Color32::from_rgb(38, 48, 64),
@@ -219,6 +225,9 @@ impl Palette {
                 badge_win32_bg: Color32::from_rgb(224, 242, 254),
                 badge_win32_fg: Color32::from_rgb(3, 105, 161),
                 badge_win32_border: Color32::from_rgb(125, 211, 252),
+                badge_amber_bg: Color32::from_rgb(254, 243, 199),
+                badge_amber_fg: Color32::from_rgb(146, 64, 14),
+                badge_amber_border: Color32::from_rgb(252, 211, 77),
 
                 treemap_header_bg: Color32::from_rgb(232, 238, 246),
                 treemap_header_hover: Color32::from_rgb(214, 226, 240),

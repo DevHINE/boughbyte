@@ -1,0 +1,3 @@
+# Keep blank_issues_enabled: true so BoughByte's in-app pre-filled
+# issues/new?title=...&body=... links continue to work seamlessly.
+blank_issues_enabled: true

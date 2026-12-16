@@ -677,6 +677,10 @@ fn show_view_menu(
                     .checkbox(&mut cols.allocated, "Allocated")
                     .changed();
                 cols_changed |= columns[0].checkbox(&mut cols.percent, "% Parent").changed();
+                cols_changed |= columns[0]
+                    .checkbox(&mut cols.change, "Change (Δ)")
+                    .on_hover_text("Show space freed/added since this target's session baseline")
+                    .changed();
 
                 cols_changed |= columns[1].checkbox(&mut cols.files, "Files").changed();
                 cols_changed |= columns[1].checkbox(&mut cols.folders, "Folders").changed();

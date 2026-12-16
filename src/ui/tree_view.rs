@@ -20,12 +20,53 @@ const HEADER_HEIGHT: f32 = 28.0;
 const INDENT_STEP: f32 = 16.0;
 pub const MIN_NAME_WIDTH: f32 = 160.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeColumn {
+    Name,
+    Size,
+    Allocated,
+    Percent,
+    Change,
+    Files,
+    Folders,
+    Modified,
+}
+
+impl TreeColumn {
+    #[cfg(test)]
+    pub fn from_sort(col: SortColumn) -> Self {
+        match col {
+            SortColumn::Name => TreeColumn::Name,
+            SortColumn::Size => TreeColumn::Size,
+            SortColumn::Allocated => TreeColumn::Allocated,
+            SortColumn::Percent => TreeColumn::Percent,
+            SortColumn::Files => TreeColumn::Files,
+            SortColumn::Folders => TreeColumn::Folders,
+            SortColumn::Modified => TreeColumn::Modified,
+        }
+    }
+
+    pub fn as_sort(self) -> Option<SortColumn> {
+        match self {
+            TreeColumn::Name => Some(SortColumn::Name),
+            TreeColumn::Size => Some(SortColumn::Size),
+            TreeColumn::Allocated => Some(SortColumn::Allocated),
+            TreeColumn::Percent => Some(SortColumn::Percent),
+            TreeColumn::Change => None,
+            TreeColumn::Files => Some(SortColumn::Files),
+            TreeColumn::Folders => Some(SortColumn::Folders),
+            TreeColumn::Modified => Some(SortColumn::Modified),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColumnWidths {
     pub size: f32,
     pub allocated: f32,
     pub percent: f32,
+    pub change: f32,
     pub files: f32,
     pub folders: f32,
     pub modified: f32,
@@ -37,6 +78,7 @@ impl Default for ColumnWidths {
             size: 80.0,
             allocated: 86.0,
             percent: 92.0,
+            change: 88.0,
             files: 66.0,
             folders: 66.0,
             modified: 136.0,
@@ -45,60 +87,71 @@ impl Default for ColumnWidths {
 }
 
 impl ColumnWidths {
+    pub const CHANGE_BOUNDS: (f32, f32) = (68.0, 150.0);
+
+    #[cfg(test)]
     pub fn bounds(col: SortColumn) -> (f32, f32) {
+        Self::bounds_tree(TreeColumn::from_sort(col))
+    }
+
+    pub fn bounds_tree(col: TreeColumn) -> (f32, f32) {
         match col {
-            SortColumn::Name => (MIN_NAME_WIDTH, 2000.0),
-            SortColumn::Size => (56.0, 200.0),
-            SortColumn::Allocated => (64.0, 200.0),
-            SortColumn::Percent => (68.0, 220.0),
-            SortColumn::Files => (50.0, 180.0),
-            SortColumn::Folders => (52.0, 180.0),
-            SortColumn::Modified => (90.0, 240.0),
+            TreeColumn::Name => (MIN_NAME_WIDTH, 2000.0),
+            TreeColumn::Size => (56.0, 200.0),
+            TreeColumn::Allocated => (64.0, 200.0),
+            TreeColumn::Percent => (68.0, 220.0),
+            TreeColumn::Change => Self::CHANGE_BOUNDS,
+            TreeColumn::Files => (50.0, 180.0),
+            TreeColumn::Folders => (52.0, 180.0),
+            TreeColumn::Modified => (90.0, 240.0),
         }
     }
 
-    pub fn get(&self, col: SortColumn) -> f32 {
+    pub fn get_tree(&self, col: TreeColumn) -> f32 {
         match col {
-            SortColumn::Name => MIN_NAME_WIDTH,
-            SortColumn::Size => self.size,
-            SortColumn::Allocated => self.allocated,
-            SortColumn::Percent => self.percent,
-            SortColumn::Files => self.files,
-            SortColumn::Folders => self.folders,
-            SortColumn::Modified => self.modified,
+            TreeColumn::Name => MIN_NAME_WIDTH,
+            TreeColumn::Size => self.size,
+            TreeColumn::Allocated => self.allocated,
+            TreeColumn::Percent => self.percent,
+            TreeColumn::Change => self.change,
+            TreeColumn::Files => self.files,
+            TreeColumn::Folders => self.folders,
+            TreeColumn::Modified => self.modified,
         }
     }
 
-    pub fn set(&mut self, col: SortColumn, width: f32) {
-        let (min_w, max_w) = Self::bounds(col);
-        let fallback = Self::default().get(col);
+    pub fn set_tree(&mut self, col: TreeColumn, width: f32) {
+        let (min_w, max_w) = Self::bounds_tree(col);
+        let fallback = Self::default().get_tree(col);
         let clamped = if width.is_finite() {
             width.clamp(min_w, max_w)
         } else {
             fallback
         };
         match col {
-            SortColumn::Name => {}
-            SortColumn::Size => self.size = clamped,
-            SortColumn::Allocated => self.allocated = clamped,
-            SortColumn::Percent => self.percent = clamped,
-            SortColumn::Files => self.files = clamped,
-            SortColumn::Folders => self.folders = clamped,
-            SortColumn::Modified => self.modified = clamped,
+            TreeColumn::Name => {}
+            TreeColumn::Size => self.size = clamped,
+            TreeColumn::Allocated => self.allocated = clamped,
+            TreeColumn::Percent => self.percent = clamped,
+            TreeColumn::Change => self.change = clamped,
+            TreeColumn::Files => self.files = clamped,
+            TreeColumn::Folders => self.folders = clamped,
+            TreeColumn::Modified => self.modified = clamped,
         }
     }
 
     pub fn sanitized(mut self) -> Self {
         for col in [
-            SortColumn::Size,
-            SortColumn::Allocated,
-            SortColumn::Percent,
-            SortColumn::Files,
-            SortColumn::Folders,
-            SortColumn::Modified,
+            TreeColumn::Size,
+            TreeColumn::Allocated,
+            TreeColumn::Percent,
+            TreeColumn::Change,
+            TreeColumn::Files,
+            TreeColumn::Folders,
+            TreeColumn::Modified,
         ] {
-            let v = self.get(col);
-            self.set(col, v);
+            let v = self.get_tree(col);
+            self.set_tree(col, v);
         }
         self
     }
@@ -110,6 +163,7 @@ pub struct VisibleColumns {
     pub size: bool,
     pub allocated: bool,
     pub percent: bool,
+    pub change: bool,
     pub files: bool,
     pub folders: bool,
     pub modified: bool,
@@ -121,6 +175,7 @@ impl Default for VisibleColumns {
             size: true,
             allocated: true,
             percent: true,
+            change: false,
             files: true,
             folders: true,
             modified: true,
@@ -240,7 +295,18 @@ impl TreeViewState {
         self.selected = Some(tree.root);
         self.dirty = true;
         self.scroll_to_row = Some(0);
-        self.row_anims.clear();
+        if self.rows.len() > 2_000 {
+            let old_rows = std::mem::take(&mut self.rows);
+            std::thread::spawn(move || drop(old_rows));
+        } else {
+            self.rows.clear();
+        }
+        if self.row_anims.len() > 2_000 {
+            let old_anims = std::mem::take(&mut self.row_anims);
+            std::thread::spawn(move || drop(old_anims));
+        } else {
+            self.row_anims.clear();
+        }
         self.anim_active = false;
         self.settle_elapsed = 0.0;
     }
@@ -649,6 +715,7 @@ impl TreeViewState {
         &mut self,
         ui: &mut Ui,
         tree: &ScanTree,
+        baseline_nodes: Option<&HashMap<String, u64>>,
         palette: &Palette,
         display_mode: DisplayMode,
         size_unit: SizeUnit,
@@ -728,6 +795,7 @@ impl TreeViewState {
                     metrics,
                     &cols,
                     tree,
+                    baseline_nodes,
                     palette,
                     display_mode,
                     size_unit,
@@ -1007,33 +1075,40 @@ impl TreeViewState {
                     Stroke::new(1.0_f32, palette.border_subtle),
                 );
 
-                let all_defs: [(SortColumn, &str, f32, f32, bool); 7] = [
-                    (SortColumn::Name, "Name", cols.x_name, cols.w_name, false),
-                    (SortColumn::Size, "Size", cols.x_size, cols.w_size, true),
+                let all_defs: [(TreeColumn, &str, f32, f32, bool); 8] = [
+                    (TreeColumn::Name, "Name", cols.x_name, cols.w_name, false),
+                    (TreeColumn::Size, "Size", cols.x_size, cols.w_size, true),
                     (
-                        SortColumn::Allocated,
+                        TreeColumn::Allocated,
                         "Allocated",
                         cols.x_alloc,
                         cols.w_alloc,
                         true,
                     ),
                     (
-                        SortColumn::Percent,
+                        TreeColumn::Percent,
                         "% Parent",
                         cols.x_pct,
                         cols.w_pct,
                         true,
                     ),
-                    (SortColumn::Files, "Files", cols.x_files, cols.w_files, true),
                     (
-                        SortColumn::Folders,
+                        TreeColumn::Change,
+                        "Change Δ",
+                        cols.x_change,
+                        cols.w_change,
+                        true,
+                    ),
+                    (TreeColumn::Files, "Files", cols.x_files, cols.w_files, true),
+                    (
+                        TreeColumn::Folders,
                         "Folders",
                         cols.x_folders,
                         cols.w_folders,
                         true,
                     ),
                     (
-                        SortColumn::Modified,
+                        TreeColumn::Modified,
                         "Last Modified",
                         cols.x_mod,
                         cols.w_mod,
@@ -1041,7 +1116,7 @@ impl TreeViewState {
                     ),
                 ];
 
-                let visible_defs: Vec<(SortColumn, &str, f32, f32, bool)> = all_defs
+                let visible_defs: Vec<(TreeColumn, &str, f32, f32, bool)> = all_defs
                     .into_iter()
                     .filter(|&(_, _, _, w, _)| w > 0.0)
                     .collect();
@@ -1076,7 +1151,13 @@ impl TreeViewState {
                         outcome.reset = true;
                     } else if div_resp.dragged() {
                         let dx = div_resp.drag_delta().x;
-                        if apply_column_divider_drag(column_widths, cols, left_col, right_col, dx) {
+                        if apply_tree_column_divider_drag(
+                            column_widths,
+                            cols,
+                            left_col,
+                            right_col,
+                            dx,
+                        ) {
                             outcome.widths_changed = true;
                         }
                     }
@@ -1104,19 +1185,27 @@ impl TreeViewState {
                         Pos2::new(click_left, cell.top()),
                         Pos2::new(click_right, cell.bottom()),
                     );
-                    let resp =
-                        ui.interact(click_cell, ui.id().with(("hdr", col as u8)), Sense::click());
-                    if resp.hovered() && !any_divider_active {
+                    let sort_col_opt = col.as_sort();
+                    let resp = ui.interact(
+                        click_cell,
+                        ui.id().with(("hdr", col as u8)),
+                        if sort_col_opt.is_some() {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    if resp.hovered() && !any_divider_active && sort_col_opt.is_some() {
                         painter.rect_filled(cell, CornerRadius::ZERO, palette.bg_row_hover);
                     }
 
-                    let is_sorted = self.sort_col == col;
+                    let is_sorted = sort_col_opt == Some(self.sort_col);
                     let is_metric_col = matches!(
                         (display_mode, col),
-                        (DisplayMode::Size, SortColumn::Size)
-                            | (DisplayMode::Allocated, SortColumn::Allocated)
-                            | (DisplayMode::Percent, SortColumn::Percent)
-                            | (DisplayMode::FileCount, SortColumn::Files)
+                        (DisplayMode::Size, TreeColumn::Size)
+                            | (DisplayMode::Allocated, TreeColumn::Allocated)
+                            | (DisplayMode::Percent, TreeColumn::Percent)
+                            | (DisplayMode::FileCount, TreeColumn::Files)
                     );
                     let text_col = if is_sorted || is_metric_col {
                         palette.accent
@@ -1169,15 +1258,22 @@ impl TreeViewState {
                         }
                     }
 
-                    if resp.clicked() && !any_divider_active {
-                        let next_dir = if self.sort_col == col {
+                    if col == TreeColumn::Change && resp.hovered() && !any_divider_active {
+                        resp.on_hover_text(
+                            "Allocated space change (Δ) compared to this target's session baseline",
+                        );
+                    } else if let Some(sort_col) = sort_col_opt
+                        && resp.clicked()
+                        && !any_divider_active
+                    {
+                        let next_dir = if self.sort_col == sort_col {
                             self.sort_dir.toggle()
-                        } else if col == SortColumn::Name {
+                        } else if sort_col == SortColumn::Name {
                             SortDir::Asc
                         } else {
                             SortDir::Desc
                         };
-                        outcome.sort_clicked = Some((col, next_dir));
+                        outcome.sort_clicked = Some((sort_col, next_dir));
                     }
                 }
 
@@ -1216,6 +1312,7 @@ impl TreeViewState {
         metrics: DisplayedRowMetrics,
         cols: &ColumnLayout,
         tree: &ScanTree,
+        baseline_nodes: Option<&HashMap<String, u64>>,
         palette: &Palette,
         display_mode: DisplayMode,
         size_unit: SizeUnit,
@@ -1448,6 +1545,36 @@ impl TreeViewState {
                 format_percent(anim_pct * 100.0),
                 tab_font.clone(),
                 active_col(display_mode == DisplayMode::Percent),
+            );
+        }
+
+        // Change (Δ) vs session baseline
+        if cols.w_change > 0.0 {
+            let cell = Rect::from_min_size(
+                Pos2::new(row_rect.left() + cols.x_change, row_rect.top()),
+                Vec2::new(cols.w_change, ROW_HEIGHT),
+            );
+            let cp = painter.with_clip_rect(cell);
+            let delta = if tree.stats.is_partial {
+                0
+            } else if let Some(base_map) = baseline_nodes {
+                compute_row_baseline_delta(tree, row.kind, base_map)
+            } else {
+                0
+            };
+            let (delta_text, delta_col) = if delta < 0 {
+                (format_delta_bytes(delta, size_unit), palette.success)
+            } else if delta > 0 {
+                (format_delta_bytes(delta, size_unit), palette.badge_amber_fg)
+            } else {
+                ("—".to_string(), palette.text_muted)
+            };
+            cp.text(
+                Pos2::new(cell.right() - 8.0, cell.center().y),
+                Align2::RIGHT_CENTER,
+                delta_text,
+                tab_font.clone(),
+                delta_col,
             );
         }
 
@@ -1711,6 +1838,8 @@ pub struct ColumnLayout {
     pub w_alloc: f32,
     pub x_pct: f32,
     pub w_pct: f32,
+    pub x_change: f32,
+    pub w_change: f32,
     pub x_files: f32,
     pub w_files: f32,
     pub x_folders: f32,
@@ -1720,15 +1849,16 @@ pub struct ColumnLayout {
 }
 
 impl ColumnLayout {
-    pub fn width_of(&self, col: SortColumn) -> f32 {
+    pub fn width_of_tree(&self, col: TreeColumn) -> f32 {
         match col {
-            SortColumn::Name => self.w_name,
-            SortColumn::Size => self.w_size,
-            SortColumn::Allocated => self.w_alloc,
-            SortColumn::Percent => self.w_pct,
-            SortColumn::Files => self.w_files,
-            SortColumn::Folders => self.w_folders,
-            SortColumn::Modified => self.w_mod,
+            TreeColumn::Name => self.w_name,
+            TreeColumn::Size => self.w_size,
+            TreeColumn::Allocated => self.w_alloc,
+            TreeColumn::Percent => self.w_pct,
+            TreeColumn::Change => self.w_change,
+            TreeColumn::Files => self.w_files,
+            TreeColumn::Folders => self.w_folders,
+            TreeColumn::Modified => self.w_mod,
         }
     }
 
@@ -1741,89 +1871,99 @@ impl ColumnLayout {
         let d_size = if visible.size { w.size } else { 0.0 };
         let d_alloc = if visible.allocated { w.allocated } else { 0.0 };
         let d_pct = if visible.percent { w.percent } else { 0.0 };
+        let d_change = if visible.change { w.change } else { 0.0 };
         let d_files = if visible.files { w.files } else { 0.0 };
         let d_folders = if visible.folders { w.folders } else { 0.0 };
         let d_mod = if visible.modified { w.modified } else { 0.0 };
 
-        let desired_sum = d_size + d_alloc + d_pct + d_files + d_folders + d_mod;
+        let desired_sum = d_size + d_alloc + d_pct + d_change + d_files + d_folders + d_mod;
 
-        let (w_size, w_alloc, w_pct, w_files, w_folders, w_mod) = if desired_sum <= avail_right {
-            (d_size, d_alloc, d_pct, d_files, d_folders, d_mod)
-        } else {
-            let m_size = if visible.size {
-                ColumnWidths::bounds(SortColumn::Size).0
+        let (w_size, w_alloc, w_pct, w_change, w_files, w_folders, w_mod) =
+            if desired_sum <= avail_right {
+                (d_size, d_alloc, d_pct, d_change, d_files, d_folders, d_mod)
             } else {
-                0.0
-            };
-            let m_alloc = if visible.allocated {
-                ColumnWidths::bounds(SortColumn::Allocated).0
-            } else {
-                0.0
-            };
-            let m_pct = if visible.percent {
-                ColumnWidths::bounds(SortColumn::Percent).0
-            } else {
-                0.0
-            };
-            let m_files = if visible.files {
-                ColumnWidths::bounds(SortColumn::Files).0
-            } else {
-                0.0
-            };
-            let m_folders = if visible.folders {
-                ColumnWidths::bounds(SortColumn::Folders).0
-            } else {
-                0.0
-            };
-            let m_mod = if visible.modified {
-                ColumnWidths::bounds(SortColumn::Modified).0
-            } else {
-                0.0
-            };
-            let min_sum = m_size + m_alloc + m_pct + m_files + m_folders + m_mod;
-
-            if min_sum <= avail_right {
-                // Smoothly scale down between user widths and column minimums so all enabled columns stay visible.
-                let span = (desired_sum - min_sum).max(1e-3);
-                let t = ((avail_right - min_sum) / span).clamp(0.0, 1.0);
-                let lerp = |m: f32, d: f32| if d > 0.0 { m + (d - m) * t } else { 0.0 };
-                (
-                    lerp(m_size, d_size),
-                    lerp(m_alloc, d_alloc),
-                    lerp(m_pct, d_pct),
-                    lerp(m_files, d_files),
-                    lerp(m_folders, d_folders),
-                    lerp(m_mod, d_mod),
-                )
-            } else {
-                // Ultra-narrow pane fallback: allocate minimums in priority order while protecting Name readability.
-                let mut budget = avail_right;
-                let mut take = |enabled: bool, min_w: f32| -> f32 {
-                    if enabled && budget >= min_w {
-                        budget -= min_w;
-                        min_w
-                    } else {
-                        0.0
-                    }
+                let m_size = if visible.size {
+                    ColumnWidths::bounds_tree(TreeColumn::Size).0
+                } else {
+                    0.0
                 };
-                let w_alloc = take(visible.allocated, m_alloc);
-                let w_size = take(visible.size, m_size);
-                let w_pct = take(visible.percent, m_pct);
-                let w_files = take(visible.files, m_files);
-                let w_folders = take(visible.folders, m_folders);
-                let w_mod = take(visible.modified, m_mod);
-                (w_size, w_alloc, w_pct, w_files, w_folders, w_mod)
-            }
-        };
+                let m_alloc = if visible.allocated {
+                    ColumnWidths::bounds_tree(TreeColumn::Allocated).0
+                } else {
+                    0.0
+                };
+                let m_pct = if visible.percent {
+                    ColumnWidths::bounds_tree(TreeColumn::Percent).0
+                } else {
+                    0.0
+                };
+                let m_change = if visible.change {
+                    ColumnWidths::bounds_tree(TreeColumn::Change).0
+                } else {
+                    0.0
+                };
+                let m_files = if visible.files {
+                    ColumnWidths::bounds_tree(TreeColumn::Files).0
+                } else {
+                    0.0
+                };
+                let m_folders = if visible.folders {
+                    ColumnWidths::bounds_tree(TreeColumn::Folders).0
+                } else {
+                    0.0
+                };
+                let m_mod = if visible.modified {
+                    ColumnWidths::bounds_tree(TreeColumn::Modified).0
+                } else {
+                    0.0
+                };
+                let min_sum = m_size + m_alloc + m_pct + m_change + m_files + m_folders + m_mod;
 
-        let right_sum = w_size + w_alloc + w_pct + w_files + w_folders + w_mod;
+                if min_sum <= avail_right {
+                    // Smoothly scale down between user widths and column minimums so all enabled columns stay visible.
+                    let span = (desired_sum - min_sum).max(1e-3);
+                    let t = ((avail_right - min_sum) / span).clamp(0.0, 1.0);
+                    let lerp = |m: f32, d: f32| if d > 0.0 { m + (d - m) * t } else { 0.0 };
+                    (
+                        lerp(m_size, d_size),
+                        lerp(m_alloc, d_alloc),
+                        lerp(m_pct, d_pct),
+                        lerp(m_change, d_change),
+                        lerp(m_files, d_files),
+                        lerp(m_folders, d_folders),
+                        lerp(m_mod, d_mod),
+                    )
+                } else {
+                    // Ultra-narrow pane fallback: allocate minimums in priority order while protecting Name readability.
+                    let mut budget = avail_right;
+                    let mut take = |enabled: bool, min_w: f32| -> f32 {
+                        if enabled && budget >= min_w {
+                            budget -= min_w;
+                            min_w
+                        } else {
+                            0.0
+                        }
+                    };
+                    let w_alloc = take(visible.allocated, m_alloc);
+                    let w_change = take(visible.change, m_change);
+                    let w_size = take(visible.size, m_size);
+                    let w_pct = take(visible.percent, m_pct);
+                    let w_files = take(visible.files, m_files);
+                    let w_folders = take(visible.folders, m_folders);
+                    let w_mod = take(visible.modified, m_mod);
+                    (w_size, w_alloc, w_pct, w_change, w_files, w_folders, w_mod)
+                }
+            };
+
+        let right_sum = w_size + w_alloc + w_pct + w_change + w_files + w_folders + w_mod;
         let w_name = (total_width - right_sum).max(min_name_w);
 
         let x_name = 0.0;
         let x_size = x_name + w_name;
         let x_alloc = x_size + w_size;
         let x_pct = x_alloc + w_alloc;
-        let x_files = x_pct + w_pct;
+        let x_change = x_pct + w_pct;
+        let x_files = x_change + w_change;
         let x_folders = x_files + w_files;
         let x_mod = x_folders + w_folders;
 
@@ -1837,6 +1977,8 @@ impl ColumnLayout {
             w_alloc,
             x_pct,
             w_pct,
+            x_change,
+            w_change,
             x_files,
             w_files,
             x_folders,
@@ -1850,6 +1992,7 @@ impl ColumnLayout {
 /// Applies a horizontal drag delta `dx` to the divider between adjacent visible columns
 /// `left_col | right_col`. Tracks the cursor 1:1 while respecting every column's `[min, max]`
 /// bounds and preserving at least `MIN_NAME_WIDTH` for the Name column.
+#[cfg(test)]
 pub fn apply_column_divider_drag(
     widths: &mut ColumnWidths,
     layout: &ColumnLayout,
@@ -1857,30 +2000,47 @@ pub fn apply_column_divider_drag(
     right_col: SortColumn,
     dx: f32,
 ) -> bool {
-    if !dx.is_finite() || dx.abs() < 0.01 || right_col == SortColumn::Name {
+    apply_tree_column_divider_drag(
+        widths,
+        layout,
+        TreeColumn::from_sort(left_col),
+        TreeColumn::from_sort(right_col),
+        dx,
+    )
+}
+
+/// Tree-column variant supporting all columns including the non-sortable `Change` (`Δ`) column.
+pub fn apply_tree_column_divider_drag(
+    widths: &mut ColumnWidths,
+    layout: &ColumnLayout,
+    left_col: TreeColumn,
+    right_col: TreeColumn,
+    dx: f32,
+) -> bool {
+    if !dx.is_finite() || dx.abs() < 0.01 || right_col == TreeColumn::Name {
         return false;
     }
 
     let min_name_w = MIN_NAME_WIDTH.min(layout.total_width * 0.45);
     let name_slack = (layout.w_name - min_name_w).max(0.0);
 
-    if left_col == SortColumn::Name {
-        let cur_r = layout.width_of(right_col);
-        let (min_r, max_r) = ColumnWidths::bounds(right_col);
+    if left_col == TreeColumn::Name {
+        let cur_r = layout.width_of_tree(right_col);
+        let (min_r, max_r) = ColumnWidths::bounds_tree(right_col);
         let max_grow_r = (max_r - cur_r).max(0.0).min(name_slack);
         let max_shrink_r = (cur_r - min_r).max(0.0);
         let applied_dx = dx.clamp(-max_grow_r, max_shrink_r);
         if applied_dx.abs() < 0.01 {
             return false;
         }
-        widths.set(right_col, cur_r - applied_dx);
+        widths.set_tree(right_col, cur_r - applied_dx);
         return true;
     }
 
-    let cur_l = layout.width_of(left_col);
-    let cur_r = layout.width_of(right_col);
-    let (min_l, max_l) = ColumnWidths::bounds(left_col);
-    let (min_r, max_r) = ColumnWidths::bounds(right_col);
+    let cur_l = layout.width_of_tree(left_col);
+    let cur_r = layout.width_of_tree(right_col);
+    let (min_l, max_l) = ColumnWidths::bounds_tree(left_col);
+    let (min_r, max_r) = ColumnWidths::bounds_tree(right_col);
 
     if dx > 0.0 {
         // Dragging right: widen `left_col` and shrink `right_col` 1:1.
@@ -1889,8 +2049,8 @@ pub fn apply_column_divider_drag(
         if step < 0.01 {
             return false;
         }
-        widths.set(left_col, cur_l + step);
-        widths.set(right_col, cur_r - step);
+        widths.set_tree(left_col, cur_l + step);
+        widths.set_tree(right_col, cur_r - step);
         true
     } else {
         // Dragging left: shrink `left_col` and widen `right_col` 1:1; if `left_col` reaches its
@@ -1903,9 +2063,75 @@ pub fn apply_column_divider_drag(
         if total_grow_r < 0.01 {
             return false;
         }
-        widths.set(left_col, cur_l - from_left);
-        widths.set(right_col, cur_r + total_grow_r);
+        widths.set_tree(left_col, cur_l - from_left);
+        widths.set_tree(right_col, cur_r + total_grow_r);
         true
+    }
+}
+
+/// Formats a signed byte delta cleanly for the `Change` (`Δ`) column (`"-23.2 MB"`, `"+4.1 MB"`, or `"—"`).
+pub fn format_delta_bytes(delta: i64, unit: SizeUnit) -> String {
+    if delta < 0 {
+        format!("-{}", format_bytes(delta.unsigned_abs(), unit))
+    } else if delta > 0 {
+        format!("+{}", format_bytes(delta as u64, unit))
+    } else {
+        "—".to_string()
+    }
+}
+
+/// Canonical case-insensitive relative path key for a node inside `tree` (`""` for root).
+pub fn node_baseline_key(tree: &ScanTree, id: NodeId) -> Option<String> {
+    if id == tree.root {
+        return Some(String::new());
+    }
+    let segs = rel_path_segments(tree, id)?;
+    let mut key = String::with_capacity(segs.iter().map(|s| s.len() + 1).sum());
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            key.push('\\');
+        }
+        key.push_str(&seg.to_ascii_lowercase());
+    }
+    Some(key)
+}
+
+/// Canonical baseline key for the virtual `[N Files]` group row inside `parent_id`.
+pub fn files_group_baseline_key(parent_key: &str) -> String {
+    let mut k = String::with_capacity(parent_key.len() + 8);
+    k.push_str(parent_key);
+    k.push_str("\0[files]");
+    k
+}
+
+fn compute_row_baseline_delta(
+    tree: &ScanTree,
+    kind: FlatRowKind,
+    baseline_nodes: &HashMap<String, u64>,
+) -> i64 {
+    match kind {
+        FlatRowKind::Node(id) => {
+            let Some(node) = tree.get(id) else {
+                return 0;
+            };
+            let Some(key) = node_baseline_key(tree, id) else {
+                return 0;
+            };
+            let base = baseline_nodes.get(&key).copied().unwrap_or(0);
+            (node.allocated as i128 - base as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        }
+        FlatRowKind::VirtualFilesGroup {
+            parent_id,
+            allocated,
+            ..
+        } => {
+            let Some(parent_key) = node_baseline_key(tree, parent_id) else {
+                return 0;
+            };
+            let group_key = files_group_baseline_key(&parent_key);
+            let base = baseline_nodes.get(&group_key).copied().unwrap_or(0);
+            (allocated as i128 - base as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        }
     }
 }
 
@@ -2073,6 +2299,7 @@ mod tests {
                 size: false,
                 allocated: true,
                 percent: false,
+                change: false,
                 files: false,
                 folders: false,
                 modified: false,
@@ -2082,10 +2309,78 @@ mod tests {
         assert_eq!(minimal.w_size, 0.0);
         assert!(minimal.w_alloc > 0.0);
         assert_eq!(minimal.w_pct, 0.0);
+        assert_eq!(minimal.w_change, 0.0);
         assert_eq!(minimal.w_files, 0.0);
         assert_eq!(minimal.w_folders, 0.0);
         assert_eq!(minimal.w_mod, 0.0);
         assert!(minimal.w_name > all.w_name);
+    }
+
+    #[test]
+    fn visible_columns_and_column_widths_backward_compat_with_change_column() {
+        // Legacy v0.3.2 JSON lacking `change` deserializes cleanly with `change: false` and `88.0` width
+        let legacy_vis: VisibleColumns = serde_json::from_str(
+            r#"{"size":true,"allocated":true,"percent":true,"files":true,"folders":true,"modified":true}"#,
+        )
+        .expect("legacy VisibleColumns parses");
+        assert!(!legacy_vis.change);
+        assert!(legacy_vis.allocated);
+
+        let legacy_w: ColumnWidths =
+            serde_json::from_str::<ColumnWidths>(r#"{"size":95.0,"allocated":100.0}"#)
+                .expect("legacy ColumnWidths parses")
+                .sanitized();
+        assert_eq!(legacy_w.change, 88.0);
+        assert_eq!(legacy_w.size, 95.0);
+
+        // Bounds clamping for `change` column (68.0..=150.0)
+        let too_small = ColumnWidths {
+            change: 10.0,
+            ..ColumnWidths::default()
+        }
+        .sanitized();
+        assert_eq!(too_small.change, 68.0);
+        let too_large = ColumnWidths {
+            change: 400.0,
+            ..ColumnWidths::default()
+        }
+        .sanitized();
+        assert_eq!(too_large.change, 150.0);
+
+        // Enabling `change` lays out cleanly without overlap even at 1040x680 @ 145% zoom
+        let vis = VisibleColumns {
+            change: true,
+            ..Default::default()
+        };
+        let zoomed_pane_w = (1040.0 / 1.45_f32) - 245.0; // left pane with right panel open
+        let layout = ColumnLayout::compute(zoomed_pane_w, vis, ColumnWidths::default());
+        assert!(layout.w_name >= MIN_NAME_WIDTH.min(layout.total_width * 0.45) - 0.1);
+        assert!(layout.w_change >= 68.0 || layout.w_change == 0.0);
+        assert!(layout.x_change + layout.w_change <= layout.x_files + 0.1);
+
+        // Dragging divider next to Change column resizes cleanly within bounds
+        let mut widths = ColumnWidths::default();
+        let wide_layout = ColumnLayout::compute(1000.0, vis, widths);
+        let prev_change = wide_layout.w_change;
+        assert!(apply_tree_column_divider_drag(
+            &mut widths,
+            &wide_layout,
+            TreeColumn::Percent,
+            TreeColumn::Change,
+            -16.0
+        ));
+        assert!((widths.change - (prev_change + 16.0)).abs() < 1e-3);
+
+        // Delta formatting for freed, grown, and unchanged rows
+        assert_eq!(
+            format_delta_bytes(-(23 * 1024 * 1024), SizeUnit::Auto),
+            "-23.0 MB"
+        );
+        assert_eq!(
+            format_delta_bytes(4 * 1024 * 1024, SizeUnit::Auto),
+            "+4.0 MB"
+        );
+        assert_eq!(format_delta_bytes(0, SizeUnit::Auto), "—");
     }
 
     #[test]
@@ -2098,6 +2393,7 @@ mod tests {
             size: 10.0,
             allocated: 9999.0,
             percent: f32::NAN,
+            change: -20.0,
             files: -50.0,
             folders: f32::INFINITY,
             modified: 500.0,
@@ -2109,6 +2405,7 @@ mod tests {
             ColumnWidths::bounds(SortColumn::Allocated).1
         );
         assert_eq!(clean.percent, def.percent);
+        assert_eq!(clean.change, ColumnWidths::CHANGE_BOUNDS.0);
         assert_eq!(clean.files, ColumnWidths::bounds(SortColumn::Files).0);
         assert_eq!(clean.folders, def.folders);
         assert_eq!(clean.modified, ColumnWidths::bounds(SortColumn::Modified).1);

@@ -1,0 +1,30 @@
+name: Feature Request
+description: Suggest an improvement or new feature for BoughByte
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature summary
+      description: A clear and concise description of the feature you'd like to see.
+      placeholder: Describe the feature or improvement...
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: How/where you'd use it
+      description: Explain the workflow or problem this feature would help solve.
+      placeholder: Describe when and how you would use this...
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Optional screenshots, mockups, or extra details.
+      placeholder: Any additional notes or references...
+    validations:
+      required: false

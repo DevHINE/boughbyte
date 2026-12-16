@@ -28,6 +28,14 @@ impl FeedbackCategory {
         }
     }
 
+    pub fn title_prefix(self) -> &'static str {
+        match self {
+            FeedbackCategory::Bug => "[Bug]",
+            FeedbackCategory::Feature => "[Feature]",
+            FeedbackCategory::Other => "[Feedback]",
+        }
+    }
+
     pub fn github_label(self) -> &'static str {
         match self {
             FeedbackCategory::Bug => "bug",
@@ -43,33 +51,97 @@ impl FeedbackCategory {
             FeedbackCategory::Other => "Feedback",
         }
     }
+
+    pub fn details_placeholder(self) -> &'static str {
+        match self {
+            FeedbackCategory::Bug => "What went wrong? What did you expect? Steps to reproduce...",
+            FeedbackCategory::Feature => {
+                "What would you like BoughByte to do, and when/where would you use it?"
+            }
+            FeedbackCategory::Other => "Share your question, suggestion, or feedback...",
+        }
+    }
+
+    pub fn details_hint(self) -> &'static str {
+        match self {
+            FeedbackCategory::Bug => {
+                "Include what happened, what you expected, and steps to reproduce."
+            }
+            FeedbackCategory::Feature => {
+                "Describe the workflow or problem this would solve for you."
+            }
+            FeedbackCategory::Other => {
+                "Questions, polish ideas, or general impressions are all welcome."
+            }
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AppDiagnostics {
+/// 100% anonymous diagnostic context attached to feedback reports when opted in.
+/// Contains ZERO usernames, ZERO drive letters, and ZERO real file or folder paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedbackContext {
     pub version: &'static str,
-    pub is_elevated: bool,
-    pub ui_zoom: f32,
+    pub platform: &'static str,
+    pub elevated: bool,
+    pub scan_engine: &'static str,
+    pub target_kind: &'static str,
+    pub theme: &'static str,
+    pub active_tab: &'static str,
+    pub right_panel_open: bool,
+    pub ui_zoom_pct: u32,
+    pub window_size: [u32; 2],
+    pub cache_enabled: bool,
+    pub skipped_errors: u64,
 }
 
-impl AppDiagnostics {
+impl FeedbackContext {
     pub fn summary_line(self) -> String {
-        let elev = if self.is_elevated { "Yes" } else { "No" };
+        let elev = if self.elevated { "Yes" } else { "No" };
+        let cache = if self.cache_enabled { "On" } else { "Off" };
         format!(
-            "BoughByte v{}  •  Windows x86_64  •  Elevated: {}  •  Zoom: {:.0}%",
+            "v{}  •  {}  •  Elevated: {}  •  {}  •  {}  •  {}% ({}x{})  •  Cache: {}",
             self.version,
+            self.platform,
             elev,
-            self.ui_zoom * 100.0
+            self.scan_engine,
+            self.theme,
+            self.ui_zoom_pct,
+            self.window_size[0],
+            self.window_size[1],
+            cache,
         )
     }
 
     pub fn markdown_block(self) -> String {
-        let elev = if self.is_elevated { "Yes" } else { "No" };
+        let yn = |b: bool| if b { "Yes" } else { "No" };
         format!(
-            "---\n**App Info (anonymous)**\n- App: BoughByte v{}\n- Platform: Windows x86_64\n- Elevated: {}\n- UI Zoom: {:.0}%",
+            "### Diagnostics (anonymous)\n\
+             - App: BoughByte v{}\n\
+             - Platform: {}\n\
+             - Elevated: {}\n\
+             - Scan Engine: {}\n\
+             - Target Kind: {}\n\
+             - Theme: {}\n\
+             - Active Tab: {}\n\
+             - Right Panel Open: {}\n\
+             - UI Zoom: {}%\n\
+             - Window Size: {}x{}\n\
+             - Cache Enabled: {}\n\
+             - Skipped Errors: {}",
             self.version,
-            elev,
-            self.ui_zoom * 100.0
+            self.platform,
+            yn(self.elevated),
+            self.scan_engine,
+            self.target_kind,
+            self.theme,
+            self.active_tab,
+            yn(self.right_panel_open),
+            self.ui_zoom_pct,
+            self.window_size[0],
+            self.window_size[1],
+            yn(self.cache_enabled),
+            self.skipped_errors,
         )
     }
 }
@@ -119,7 +191,7 @@ impl FeedbackModalState {
         &mut self,
         ctx: &egui::Context,
         palette: &Palette,
-        diag: AppDiagnostics,
+        diag: FeedbackContext,
     ) -> FeedbackAction {
         if !self.open {
             return FeedbackAction::None;
@@ -152,7 +224,7 @@ impl FeedbackModalState {
                 }
             });
 
-        let modal_w = (screen.width() - 40.0).clamp(320.0, 460.0);
+        let modal_w = (screen.width() - 40.0).clamp(320.0, 480.0);
 
         egui::Area::new(egui::Id::new("feedback_modal"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -241,13 +313,23 @@ impl FeedbackModalState {
 
                         ui.add_space(12.0);
 
-                        // Title input
-                        ui.label(
-                            RichText::new("Title")
-                                .strong()
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                        );
+                        // Title input with live category prefix hint
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Title")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "auto-tagged as {}",
+                                    self.category.title_prefix()
+                                ))
+                                .size(10.8)
+                                .color(palette.text_muted),
+                            );
+                        });
                         ui.add_space(4.0);
                         Frame::NONE
                             .fill(palette.bg_input)
@@ -269,12 +351,17 @@ impl FeedbackModalState {
 
                         ui.add_space(10.0);
 
-                        // Details multiline input
+                        // Details multiline input with contextual prompt hint
                         ui.label(
                             RichText::new("Details")
                                 .strong()
                                 .size(11.5)
                                 .color(palette.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(self.category.details_hint())
+                                .size(10.8)
+                                .color(palette.text_muted),
                         );
                         ui.add_space(4.0);
                         Frame::NONE
@@ -293,7 +380,7 @@ impl FeedbackModalState {
                                                 .desired_width(ui.available_width())
                                                 .hint_text(
                                                     RichText::new(
-                                                        "Describe what happened or what you'd like to see...",
+                                                        self.category.details_placeholder(),
                                                     )
                                                     .size(12.2)
                                                     .color(palette.text_muted),
@@ -304,7 +391,7 @@ impl FeedbackModalState {
 
                         ui.add_space(12.0);
 
-                        // Anonymous app info checkbox
+                        // Anonymous app diagnostics checkbox + preview
                         Frame::NONE
                             .fill(palette.bg_panel)
                             .stroke(Stroke::new(1.0_f32, palette.border_subtle))
@@ -314,13 +401,15 @@ impl FeedbackModalState {
                                 ui.set_width(ui.available_width());
                                 ui.checkbox(
                                     &mut self.include_app_info,
-                                    RichText::new("Include anonymous app info")
-                                        .size(12.2)
-                                        .color(palette.text_primary),
+                                    RichText::new(
+                                        "Include anonymous diagnostics (no paths or usernames)",
+                                    )
+                                    .size(12.0)
+                                    .color(palette.text_primary),
                                 );
                                 ui.label(
                                     RichText::new(diag.summary_line())
-                                        .size(10.8)
+                                        .size(10.6)
                                         .color(palette.text_muted),
                                 );
                             });
@@ -431,6 +520,28 @@ fn category_pill(ui: &mut Ui, label: &str, active: bool, palette: &Palette) -> b
     ui.add(btn).clicked()
 }
 
+/// Auto-prefixes the issue title with `[Bug] `, `[Feature] `, or `[Feedback] ` while
+/// avoiding double-prefixing if the user already typed the category prefix.
+pub fn format_issue_title(category: FeedbackCategory, title: &str) -> String {
+    let prefix = category.title_prefix();
+    let clean = title.trim();
+    if clean.is_empty() {
+        return format!("{prefix} {}", category.default_title());
+    }
+    if clean.len() >= prefix.len()
+        && clean
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
+        let rest = clean[prefix.len()..].trim();
+        if rest.is_empty() {
+            return format!("{prefix} {}", category.default_title());
+        }
+        return format!("{prefix} {rest}");
+    }
+    format!("{prefix} {clean}")
+}
+
 /// Pure-Rust RFC 3986 percent-encoder for query parameters (UTF-8 safe, zero extra crates).
 pub fn percent_encode(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -450,15 +561,19 @@ pub fn percent_encode(input: &str) -> String {
 pub fn format_feedback_body(
     category: FeedbackCategory,
     details: &str,
-    diag: Option<AppDiagnostics>,
+    diag: Option<FeedbackContext>,
 ) -> String {
     let trimmed = details.trim();
-    let mut body = String::new();
-    if trimmed.is_empty() {
-        body.push_str(&format!("_{}_\n", category.label()));
+    let details_section = if trimmed.is_empty() {
+        "_No additional details provided._"
     } else {
-        body.push_str(trimmed);
-    }
+        trimmed
+    };
+    let mut body = format!(
+        "### Category\n{}\n\n### Details\n{}",
+        category.label(),
+        details_section
+    );
     if let Some(info) = diag {
         body.push_str("\n\n");
         body.push_str(&info.markdown_block());
@@ -470,35 +585,25 @@ pub fn format_clipboard_report(
     category: FeedbackCategory,
     title: &str,
     details: &str,
-    diag: Option<AppDiagnostics>,
+    diag: Option<FeedbackContext>,
 ) -> String {
-    let clean_title = title.trim();
-    let effective_title = if clean_title.is_empty() {
-        category.default_title()
-    } else {
-        clean_title
-    };
+    let prefixed_title = format_issue_title(category, title);
     let body = format_feedback_body(category, details, diag);
-    format!("[{}] {}\n\n{}", category.label(), effective_title, body)
+    format!("{prefixed_title}\n\n{body}")
 }
 
 pub fn build_github_issue_url(
     category: FeedbackCategory,
     title: &str,
     details: &str,
-    diag: Option<AppDiagnostics>,
+    diag: Option<FeedbackContext>,
 ) -> String {
-    let clean_title = title.trim();
-    let effective_title = if clean_title.is_empty() {
-        category.default_title()
-    } else {
-        clean_title
-    };
+    let prefixed_title = format_issue_title(category, title);
     let body = format_feedback_body(category, details, diag);
     format!(
         "{}?title={}&body={}&labels={}",
         GITHUB_ISSUES_NEW_URL,
-        percent_encode(effective_title),
+        percent_encode(&prefixed_title),
         percent_encode(&body),
         percent_encode(category.github_label()),
     )
@@ -507,6 +612,23 @@ pub fn build_github_issue_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_context() -> FeedbackContext {
+        FeedbackContext {
+            version: "0.3.3",
+            platform: "Windows x86_64",
+            elevated: true,
+            scan_engine: "NTFS MFT",
+            target_kind: "Drive",
+            theme: "Dark",
+            active_tab: "Treemap",
+            right_panel_open: true,
+            ui_zoom_pct: 125,
+            window_size: [1040, 680],
+            cache_enabled: true,
+            skipped_errors: 4,
+        }
+    }
 
     #[test]
     fn percent_encode_handles_ascii_reserved_and_unicode_arabic() {
@@ -523,12 +645,44 @@ mod tests {
     }
 
     #[test]
-    fn github_issue_url_generation_for_all_categories_and_diagnostics() {
-        let diag = AppDiagnostics {
-            version: "0.3.1",
-            is_elevated: true,
-            ui_zoom: 1.25,
-        };
+    fn title_prefix_handles_all_categories_and_avoids_double_prefix() {
+        assert_eq!(
+            format_issue_title(FeedbackCategory::Bug, "Drive switch freezes"),
+            "[Bug] Drive switch freezes"
+        );
+        assert_eq!(
+            format_issue_title(FeedbackCategory::Bug, "[Bug] Already prefixed"),
+            "[Bug] Already prefixed"
+        );
+        assert_eq!(
+            format_issue_title(FeedbackCategory::Bug, "  [bug]   lowercase prefix "),
+            "[Bug] lowercase prefix"
+        );
+        assert_eq!(
+            format_issue_title(FeedbackCategory::Feature, "Add diff column"),
+            "[Feature] Add diff column"
+        );
+        assert_eq!(
+            format_issue_title(FeedbackCategory::Feature, "[FEATURE] Add diff column"),
+            "[Feature] Add diff column"
+        );
+        assert_eq!(
+            format_issue_title(FeedbackCategory::Other, "Love the speed"),
+            "[Feedback] Love the speed"
+        );
+        assert_eq!(
+            format_issue_title(FeedbackCategory::Other, "[feedback] Love the speed"),
+            "[Feedback] Love the speed"
+        );
+        assert_eq!(
+            format_issue_title(FeedbackCategory::Other, "   "),
+            "[Feedback] Feedback"
+        );
+    }
+
+    #[test]
+    fn github_issue_url_and_anonymous_diagnostics_contain_zero_paths() {
+        let diag = sample_context();
 
         let bug_url = build_github_issue_url(
             FeedbackCategory::Bug,
@@ -537,12 +691,30 @@ mod tests {
             Some(diag),
         );
         assert!(bug_url.starts_with("https://github.com/DevHINE/boughbyte/issues/new?"));
-        assert!(bug_url.contains("title=Zoom%20too%20fast"));
+        assert!(bug_url.contains("title=%5BBug%5D%20Zoom%20too%20fast"));
         assert!(bug_url.contains("labels=bug"));
-        assert!(bug_url.contains("BoughByte%20v0.3.1"));
+        assert!(bug_url.contains("BoughByte%20v0.3.3"));
         assert!(bug_url.contains("Windows%20x86_64"));
         assert!(bug_url.contains("Elevated%3A%20Yes"));
+        assert!(bug_url.contains("Scan%20Engine%3A%20NTFS%20MFT"));
+        assert!(bug_url.contains("Target%20Kind%3A%20Drive"));
+        assert!(bug_url.contains("Theme%3A%20Dark"));
+        assert!(bug_url.contains("Active%20Tab%3A%20Treemap"));
+        assert!(bug_url.contains("Right%20Panel%20Open%3A%20Yes"));
         assert!(bug_url.contains("UI%20Zoom%3A%20125%25"));
+        assert!(bug_url.contains("Window%20Size%3A%201040x680"));
+        assert!(bug_url.contains("Cache%20Enabled%3A%20Yes"));
+        assert!(bug_url.contains("Skipped%20Errors%3A%204"));
+
+        let body = format_feedback_body(FeedbackCategory::Bug, "Steps here", Some(diag));
+        assert!(body.contains("### Category\nBug Report"));
+        assert!(body.contains("### Details\nSteps here"));
+        assert!(body.contains("### Diagnostics (anonymous)"));
+        // Verify zero filesystem path or user profile leakage in diagnostics
+        let diag_block = diag.markdown_block();
+        assert!(!diag_block.contains("C:\\"));
+        assert!(!diag_block.contains("Users"));
+        assert!(!diag_block.contains("/home/"));
 
         let feat_url = build_github_issue_url(
             FeedbackCategory::Feature,
@@ -550,8 +722,9 @@ mod tests {
             "Pure black background option",
             None,
         );
+        assert!(feat_url.contains("title=%5BFeature%5D%20Add%20dark%20AMOLED%20theme"));
         assert!(feat_url.contains("labels=enhancement"));
-        assert!(!feat_url.contains("App%20Info"));
+        assert!(!feat_url.contains("Diagnostics"));
 
         // Empty title falls back cleanly while preserving Arabic details
         let other_url = build_github_issue_url(
@@ -560,8 +733,27 @@ mod tests {
             "اقتراح تحسين الواجهة",
             Some(diag),
         );
-        assert!(other_url.contains("title=Feedback"));
+        assert!(other_url.contains("title=%5BFeedback%5D%20Feedback"));
         assert!(other_url.contains("labels=feedback"));
         assert!(other_url.contains("%D8%A7%D9%82%D8%AA%D8%B1%D8%A7%D8%AD"));
+    }
+
+    #[test]
+    fn contextual_placeholders_match_category() {
+        assert!(
+            FeedbackCategory::Bug
+                .details_placeholder()
+                .contains("Steps to reproduce")
+        );
+        assert!(
+            FeedbackCategory::Feature
+                .details_placeholder()
+                .contains("when/where would you use it")
+        );
+        assert!(
+            FeedbackCategory::Other
+                .details_placeholder()
+                .contains("question, suggestion, or feedback")
+        );
     }
 }
