@@ -1,0 +1,49 @@
+[package]
+name = "boughbyte"
+version = "0.1.0"
+edition = "2024"
+description = "Fast native disk space analyzer for Windows, written in Rust."
+license = "MIT"
+repository = "https://github.com/DevHINE/boughbyte"
+readme = "README.md"
+keywords = ["disk", "analyzer", "windows", "ntfs", "treemap"]
+categories = ["filesystem", "gui"]
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+rfd = "0.15"
+rayon = "1.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
+ureq = { version = "2.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+semver = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

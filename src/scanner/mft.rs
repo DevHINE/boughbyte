@@ -1,0 +1,963 @@
+use crate::model::{
+    FILE_ATTR_COMPRESSED, FILE_ATTR_DIRECTORY, FILE_ATTR_OFFLINE, FILE_ATTR_RECALL_ON_DATA_ACCESS,
+    FILE_ATTR_RECALL_ON_OPEN, FILE_ATTR_REPARSE_POINT, FsNode, NodeId, ScanEngineKind,
+    ScanProgress, ScanStats, ScanTree, filetime_to_unix_secs,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+const MFT_ROOT_RECORD: u64 = 5;
+const FILE_SIGNATURE: &[u8; 4] = b"FILE";
+const ATTR_STANDARD_INFORMATION: u32 = 0x10;
+const ATTR_FILE_NAME: u32 = 0x30;
+const ATTR_DATA: u32 = 0x80;
+const ATTR_END: u32 = 0xFFFF_FFFF;
+
+const ATTR_FLAG_COMPRESSED: u16 = 0x0001;
+const ATTR_FLAG_SPARSE: u16 = 0x8000;
+
+const MFT_FLAG_IN_USE: u16 = 0x0001;
+const MFT_FLAG_DIRECTORY: u16 = 0x0002;
+
+#[derive(Debug, Clone)]
+pub(crate) struct MftNameLink {
+    pub parent_ref: u64,
+    pub name: String,
+    pub namespace: u8,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedMftRecord {
+    pub record_num: u64,
+    pub base_record_ref: u64,
+    pub is_dir: bool,
+    pub size: u64,
+    pub allocated: u64,
+    pub has_data: bool,
+    pub modified: i64,
+    pub attributes: u32,
+    pub is_compressed: bool,
+    pub is_reparse: bool,
+    pub is_cloud_offline: bool,
+    pub links: Vec<MftNameLink>,
+    /// Data runs parsed from unnamed `$DATA` attribute (only captured when requested, e.g. record #0).
+    pub data_runs: Vec<(i64, u64)>,
+}
+
+/// Applies the NTFS Update Sequence Array (USA) fixup to an in-memory MFT record buffer.
+pub(crate) fn apply_usa_fixup(record: &mut [u8], sector_size: usize) -> bool {
+    if record.len() < 48 || sector_size < 2 || &record[0..4] != FILE_SIGNATURE {
+        return false;
+    }
+    let usa_offset = u16::from_le_bytes([record[4], record[5]]) as usize;
+    let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
+
+    if usa_count < 2 || usa_offset + usa_count * 2 > record.len() {
+        return false;
+    }
+    let usn0 = record[usa_offset];
+    let usn1 = record[usa_offset + 1];
+
+    for i in 1..usa_count {
+        let sector_end = i * sector_size;
+        if sector_end > record.len() {
+            break;
+        }
+        let fix_pos = sector_end - 2;
+        if record[fix_pos] != usn0 || record[fix_pos + 1] != usn1 {
+            return false;
+        }
+        record[fix_pos] = record[usa_offset + i * 2];
+        record[fix_pos + 1] = record[usa_offset + i * 2 + 1];
+    }
+    true
+}
+
+/// Decodes NTFS non-resident data runs into `(lcn, cluster_count)` pairs.
+/// Sparse runs (offset size == 0) have `lcn = -1` and are skipped.
+pub(crate) fn decode_data_runs(runs: &[u8]) -> Vec<(i64, u64)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut cur_lcn: i64 = 0;
+
+    while pos < runs.len() {
+        let header = runs[pos];
+        if header == 0 {
+            break;
+        }
+        pos += 1;
+        let len_bytes = (header & 0x0F) as usize;
+        let off_bytes = ((header >> 4) & 0x0F) as usize;
+        if len_bytes == 0
+            || len_bytes > 8
+            || off_bytes > 8
+            || pos + len_bytes + off_bytes > runs.len()
+        {
+            break;
+        }
+
+        let mut cluster_count = 0u64;
+        for i in 0..len_bytes {
+            cluster_count |= (runs[pos + i] as u64) << (i * 8);
+        }
+        pos += len_bytes;
+
+        if off_bytes == 0 {
+            // Sparse extent (no physical LCN on disk).
+            continue;
+        }
+
+        let mut raw_off = 0i64;
+        for i in 0..off_bytes {
+            raw_off |= (runs[pos + i] as i64) << (i * 8);
+        }
+        // Sign-extend if MSB of the last byte is set.
+        if off_bytes < 8 && (runs[pos + off_bytes - 1] & 0x80) != 0 {
+            raw_off |= !0i64 << (off_bytes * 8);
+        }
+        pos += off_bytes;
+
+        cur_lcn = cur_lcn.saturating_add(raw_off);
+        if cur_lcn >= 0 && cluster_count > 0 {
+            out.push((cur_lcn, cluster_count));
+        }
+    }
+    out
+}
+
+/// Parses a single raw NTFS `FILE` record in place (applying USA fixup first).
+/// Returns `None` if the record is unused, invalid, or corrupt.
+pub(crate) fn parse_mft_record(
+    record: &mut [u8],
+    record_num: u64,
+    sector_size: usize,
+    capture_data_runs: bool,
+) -> Option<ParsedMftRecord> {
+    if !apply_usa_fixup(record, sector_size) {
+        return None;
+    }
+
+    let first_attr_offset = u16::from_le_bytes([record[20], record[21]]) as usize;
+    let flags = u16::from_le_bytes([record[22], record[23]]);
+    if (flags & MFT_FLAG_IN_USE) == 0 {
+        return None;
+    }
+
+    let used_size = (u32::from_le_bytes([record[24], record[25], record[26], record[27]]) as usize)
+        .min(record.len());
+    let base_record_ref =
+        u64::from_le_bytes(record[32..40].try_into().ok()?) & 0x0000_FFFF_FFFF_FFFF;
+
+    let is_dir = (flags & MFT_FLAG_DIRECTORY) != 0;
+    let mut size = 0u64;
+    let mut allocated = 0u64;
+    let mut has_data = false;
+    let mut modified = 0i64;
+    let mut attributes = if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
+    let mut is_compressed = false;
+    let mut links: Vec<MftNameLink> = Vec::new();
+    let mut fn_fallback_size = 0u64;
+    let mut fn_fallback_alloc = 0u64;
+    let mut data_runs = Vec::new();
+
+    let mut pos = first_attr_offset;
+    while pos + 16 <= used_size {
+        let attr_type = u32::from_le_bytes(record[pos..pos + 4].try_into().ok()?);
+        if attr_type == ATTR_END || attr_type == 0 {
+            break;
+        }
+        let attr_len = u32::from_le_bytes(record[pos + 4..pos + 8].try_into().ok()?) as usize;
+        if attr_len < 16 || pos + attr_len > record.len() {
+            break;
+        }
+
+        let non_resident = record[pos + 8] != 0;
+        let name_len = record[pos + 9] as usize;
+        let attr_flags = u16::from_le_bytes([record[pos + 12], record[pos + 13]]);
+
+        match attr_type {
+            ATTR_STANDARD_INFORMATION if !non_resident && pos + 24 <= record.len() => {
+                let val_len =
+                    u32::from_le_bytes(record[pos + 16..pos + 20].try_into().ok()?) as usize;
+                let val_off =
+                    pos + u16::from_le_bytes([record[pos + 20], record[pos + 21]]) as usize;
+                if val_len >= 36 && val_off + 36 <= pos + attr_len {
+                    let mod_ft =
+                        u64::from_le_bytes(record[val_off + 8..val_off + 16].try_into().ok()?);
+                    modified = filetime_to_unix_secs(mod_ft);
+                    let dos_attrs =
+                        u32::from_le_bytes(record[val_off + 32..val_off + 36].try_into().ok()?);
+                    attributes |= dos_attrs;
+                }
+            }
+            ATTR_FILE_NAME if !non_resident && pos + 24 <= record.len() => {
+                let val_len =
+                    u32::from_le_bytes(record[pos + 16..pos + 20].try_into().ok()?) as usize;
+                let val_off =
+                    pos + u16::from_le_bytes([record[pos + 20], record[pos + 21]]) as usize;
+                if val_len >= 66 && val_off + 66 <= pos + attr_len {
+                    let parent_ref =
+                        u64::from_le_bytes(record[val_off..val_off + 8].try_into().ok()?)
+                            & 0x0000_FFFF_FFFF_FFFF;
+                    if modified == 0 {
+                        let fn_mod_ft =
+                            u64::from_le_bytes(record[val_off + 16..val_off + 24].try_into().ok()?);
+                        modified = filetime_to_unix_secs(fn_mod_ft);
+                    }
+                    fn_fallback_alloc =
+                        u64::from_le_bytes(record[val_off + 40..val_off + 48].try_into().ok()?);
+                    fn_fallback_size =
+                        u64::from_le_bytes(record[val_off + 48..val_off + 56].try_into().ok()?);
+                    let fn_flags =
+                        u32::from_le_bytes(record[val_off + 56..val_off + 60].try_into().ok()?);
+                    attributes |= fn_flags & 0x00FF_FFFF;
+
+                    let name_chars = record[val_off + 64] as usize;
+                    let namespace = record[val_off + 65];
+                    let name_start = val_off + 66;
+                    let name_byte_len = name_chars * 2;
+                    if name_chars > 0 && name_start + name_byte_len <= pos + attr_len {
+                        let utf16: Vec<u16> = record[name_start..name_start + name_byte_len]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        let name = String::from_utf16_lossy(&utf16);
+                        upsert_name_link(
+                            &mut links,
+                            MftNameLink {
+                                parent_ref,
+                                name,
+                                namespace,
+                            },
+                        );
+                    }
+                }
+            }
+            ATTR_DATA if name_len == 0 => {
+                if !non_resident {
+                    if pos + 20 <= record.len() {
+                        let val_len =
+                            u32::from_le_bytes(record[pos + 16..pos + 20].try_into().ok()?) as u64;
+                        size = val_len;
+                        // MFT-resident files consume 0 cluster allocation.
+                        allocated = 0;
+                        has_data = true;
+                    }
+                } else if pos + 64 <= record.len() {
+                    let lowest_vcn =
+                        u64::from_le_bytes(record[pos + 16..pos + 24].try_into().ok()?);
+                    if capture_data_runs {
+                        let run_off =
+                            u16::from_le_bytes([record[pos + 32], record[pos + 33]]) as usize;
+                        if run_off >= 64 && pos + run_off < pos + attr_len {
+                            data_runs
+                                .extend(decode_data_runs(&record[pos + run_off..pos + attr_len]));
+                        }
+                    }
+                    if lowest_vcn == 0 {
+                        let alloc_size =
+                            u64::from_le_bytes(record[pos + 40..pos + 48].try_into().ok()?);
+                        let real_size =
+                            u64::from_le_bytes(record[pos + 48..pos + 56].try_into().ok()?);
+                        let compressed_or_sparse =
+                            (attr_flags & (ATTR_FLAG_COMPRESSED | ATTR_FLAG_SPARSE)) != 0;
+                        let phys_alloc = if compressed_or_sparse && attr_len >= 72 {
+                            u64::from_le_bytes(record[pos + 64..pos + 72].try_into().ok()?)
+                        } else {
+                            alloc_size
+                        };
+                        if (attr_flags & ATTR_FLAG_COMPRESSED) != 0 {
+                            is_compressed = true;
+                        }
+                        size = real_size;
+                        allocated = phys_alloc;
+                        has_data = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        pos += attr_len;
+    }
+
+    if !is_dir
+        && !has_data
+        && base_record_ref == 0
+        && (fn_fallback_size > 0 || fn_fallback_alloc > 0)
+    {
+        size = fn_fallback_size;
+        allocated = fn_fallback_alloc;
+    }
+
+    let is_reparse = (attributes & FILE_ATTR_REPARSE_POINT) != 0;
+    let is_cloud_offline = (attributes
+        & (FILE_ATTR_OFFLINE | FILE_ATTR_RECALL_ON_DATA_ACCESS | FILE_ATTR_RECALL_ON_OPEN))
+        != 0;
+    is_compressed = is_compressed || (attributes & FILE_ATTR_COMPRESSED) != 0;
+
+    if is_cloud_offline {
+        allocated = 0;
+    }
+
+    Some(ParsedMftRecord {
+        record_num,
+        base_record_ref,
+        is_dir,
+        size: if is_dir { 0 } else { size },
+        allocated: if is_dir { 0 } else { allocated },
+        has_data,
+        modified,
+        attributes,
+        is_compressed,
+        is_reparse,
+        is_cloud_offline,
+        links,
+        data_runs,
+    })
+}
+
+/// Inserts or upgrades a `$FILE_NAME` link for the same parent, preferring Win32 (1) / Win32+DOS (3) / POSIX (0)
+/// over DOS 8.3 (2) names. Hardlinks in distinct parents are preserved as separate entries.
+fn upsert_name_link(links: &mut Vec<MftNameLink>, candidate: MftNameLink) {
+    let rank = |ns: u8| match ns {
+        3 => 4, // Win32 & DOS
+        1 => 3, // Win32
+        0 => 2, // POSIX
+        _ => 1, // DOS 8.3
+    };
+    if let Some(existing) = links
+        .iter_mut()
+        .find(|l| l.parent_ref == candidate.parent_ref)
+    {
+        if rank(candidate.namespace) > rank(existing.namespace) {
+            *existing = candidate;
+        }
+    } else {
+        links.push(candidate);
+    }
+}
+
+/// Builds a `ScanTree` from parsed MFT records starting at `target_root_path` (drive root or subpath).
+/// Deduplicates hardlink physical allocation by MFT record number so disk usage is never double-counted.
+pub(crate) fn build_tree_from_mft(
+    mut records: HashMap<u64, ParsedMftRecord>,
+    extensions: Vec<ParsedMftRecord>,
+    root_path: &Path,
+    stats: ScanStats,
+) -> Result<ScanTree, String> {
+    // Merge extension MFT records into their base records (for files with $ATTRIBUTE_LIST).
+    for ext in extensions {
+        if let Some(base) = records.get_mut(&ext.base_record_ref) {
+            for link in ext.links {
+                upsert_name_link(&mut base.links, link);
+            }
+            if !base.is_dir && ext.has_data && !base.has_data {
+                base.size = ext.size;
+                base.allocated = if base.is_cloud_offline {
+                    0
+                } else {
+                    ext.allocated
+                };
+                base.has_data = true;
+            }
+            base.is_compressed |= ext.is_compressed;
+            base.is_reparse |= ext.is_reparse;
+            base.is_cloud_offline |= ext.is_cloud_offline;
+            if base.is_cloud_offline {
+                base.allocated = 0;
+            }
+        }
+    }
+
+    // Build parent -> Vec<(child_record_num, display_name)> map.
+    let mut children_map: HashMap<u64, Vec<(u64, String)>> =
+        HashMap::with_capacity(records.len() / 8 + 16);
+    for rec in records.values() {
+        // Skip NTFS internal metafiles (records 0..16 except root record #5).
+        if rec.record_num < 16 {
+            continue;
+        }
+        for link in &rec.links {
+            if link.parent_ref == rec.record_num {
+                continue;
+            }
+            children_map
+                .entry(link.parent_ref)
+                .or_default()
+                .push((rec.record_num, link.name.clone()));
+        }
+    }
+
+    // Resolve target start record by walking path components relative to drive root.
+    let target_record = resolve_target_mft_record(&children_map, &records, root_path)?;
+
+    let mut tree = ScanTree::new(root_path.to_path_buf(), stats);
+    let mut allocated_seen: HashSet<u64> = HashSet::with_capacity(records.len());
+    let mut visited_dirs: HashSet<u64> = HashSet::new();
+    visited_dirs.insert(target_record);
+
+    let mut stack: Vec<(NodeId, u64)> = vec![(tree.root, target_record)];
+    while let Some((parent_node_id, parent_mft)) = stack.pop() {
+        let Some(children) = children_map.get(&parent_mft) else {
+            continue;
+        };
+        for (child_mft, name) in children {
+            let Some(rec) = records.get(child_mft) else {
+                continue;
+            };
+
+            if rec.is_dir {
+                let node = FsNode {
+                    id: 0,
+                    parent: Some(parent_node_id),
+                    name: name.clone(),
+                    is_dir: true,
+                    size: 0,
+                    allocated: 0,
+                    file_count: 0,
+                    folder_count: 0,
+                    modified: rec.modified,
+                    attributes: rec.attributes,
+                    is_reparse: rec.is_reparse,
+                    is_cloud_offline: rec.is_cloud_offline,
+                    is_compressed: rec.is_compressed,
+                    children: Vec::new(),
+                };
+                let new_id = tree.add_node(parent_node_id, node);
+                // Do not descend into reparse directories or previously visited dirs (loop guard).
+                if !rec.is_reparse && visited_dirs.insert(*child_mft) {
+                    stack.push((new_id, *child_mft));
+                }
+            } else {
+                // Hardlink deduplication: count physical allocated bytes only on the first MFT link seen.
+                let first_link = allocated_seen.insert(*child_mft);
+                let allocated = if first_link { rec.allocated } else { 0 };
+                let node = FsNode {
+                    id: 0,
+                    parent: Some(parent_node_id),
+                    name: name.clone(),
+                    is_dir: false,
+                    size: rec.size,
+                    allocated,
+                    file_count: 1,
+                    folder_count: 0,
+                    modified: rec.modified,
+                    attributes: rec.attributes,
+                    is_reparse: rec.is_reparse,
+                    is_cloud_offline: rec.is_cloud_offline,
+                    is_compressed: rec.is_compressed,
+                    children: Vec::new(),
+                };
+                tree.add_node(parent_node_id, node);
+            }
+        }
+    }
+
+    Ok(tree)
+}
+
+fn resolve_target_mft_record(
+    children_map: &HashMap<u64, Vec<(u64, String)>>,
+    records: &HashMap<u64, ParsedMftRecord>,
+    root_path: &Path,
+) -> Result<u64, String> {
+    let raw = root_path.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let rest = if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        trimmed[2..].trim_matches(['\\', '/'])
+    } else {
+        return Err("MFT scanner requires a local drive letter path".to_string());
+    };
+
+    if rest.is_empty() {
+        return Ok(MFT_ROOT_RECORD);
+    }
+
+    let mut cur = MFT_ROOT_RECORD;
+    for component in rest.split(['\\', '/']).filter(|s| !s.is_empty()) {
+        let Some(children) = children_map.get(&cur) else {
+            return Err(format!("Path component not found in MFT: {component}"));
+        };
+        let found = children.iter().find_map(|(cid, name)| {
+            if name.eq_ignore_ascii_case(component) {
+                Some(*cid)
+            } else {
+                None
+            }
+        });
+        let next = found.ok_or_else(|| format!("Path component not found in MFT: {component}"))?;
+        if records.get(&next).is_some_and(|r| r.is_reparse) {
+            return Err("Target subpath traverses a reparse point; use Win32 scanner".to_string());
+        }
+        cur = next;
+    }
+    Ok(cur)
+}
+
+#[cfg(windows)]
+pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
+    use crate::scanner::shell::query_volume_info;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_BEGIN, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, SetFilePointerEx,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
+    use windows::core::PCWSTR;
+
+    let started = Instant::now();
+    let drive_letter = extract_drive_letter(root)
+        .ok_or_else(|| "MFT scan requires a local drive letter path".to_string())?;
+
+    let (fs_name, _cluster_size_hint, drive_total_bytes, drive_free_bytes) =
+        query_volume_info(root);
+    if !fs_name.eq_ignore_ascii_case("NTFS") {
+        return Err(format!("Volume {drive_letter}: is {fs_name}, not NTFS"));
+    }
+
+    let vol_path = format!(r"\\.\{drive_letter}:");
+    let vol_wide: Vec<u16> = OsStr::new(&vol_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(vol_wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            HANDLE::default(),
+        )
+    }
+    .map_err(|e| format!("Cannot open raw volume {vol_path} (need Administrator): {e}"))?;
+
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!("Invalid volume handle for {vol_path}"));
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = HandleGuard(handle);
+
+    let mut vol_data = NTFS_VOLUME_DATA_BUFFER::default();
+    let mut bytes_returned = 0u32;
+    unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_NTFS_VOLUME_DATA,
+            None,
+            0,
+            Some((&mut vol_data as *mut NTFS_VOLUME_DATA_BUFFER).cast()),
+            std::mem::size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+            Some(&mut bytes_returned),
+            None,
+        )
+    }
+    .map_err(|e| format!("FSCTL_GET_NTFS_VOLUME_DATA failed: {e}"))?;
+
+    let sector_size = (vol_data.BytesPerSector as usize).max(512);
+    let cluster_size = (vol_data.BytesPerCluster as u64).max(sector_size as u64);
+    let record_size = (vol_data.BytesPerFileRecordSegment as usize).max(1024);
+    let mft_start_lcn = vol_data.MftStartLcn;
+    let mft_valid_len = vol_data.MftValidDataLength.max(0) as u64;
+
+    if mft_start_lcn < 0 || mft_valid_len < record_size as u64 {
+        return Err("Invalid NTFS MFT metadata".to_string());
+    }
+
+    // Read MFT record #0 directly from MftStartLcn to decode the complete $MFT data runs (handles fragmented MFTs!).
+    let mft_zero_offset = (mft_start_lcn as u64)
+        .checked_mul(cluster_size)
+        .ok_or_else(|| "MFT start offset overflow".to_string())?;
+    let read_zero_len = record_size.max(cluster_size as usize).min(64 * 1024);
+    let mut rec0_buf = vec![0u8; read_zero_len];
+    unsafe {
+        SetFilePointerEx(handle, mft_zero_offset as i64, None, FILE_BEGIN)
+            .map_err(|e| format!("Failed seeking to MFT start: {e}"))?;
+        let mut nread = 0u32;
+        ReadFile(handle, Some(&mut rec0_buf), Some(&mut nread), None)
+            .map_err(|e| format!("Failed reading MFT record #0: {e}"))?;
+        if (nread as usize) < record_size {
+            return Err("Short read on MFT record #0".to_string());
+        }
+    }
+
+    let rec0 = parse_mft_record(&mut rec0_buf[..record_size], 0, sector_size, true);
+    let extents: Vec<(u64, u64)> = match rec0 {
+        Some(r) if !r.data_runs.is_empty() => r
+            .data_runs
+            .into_iter()
+            .filter_map(|(lcn, cnt)| (lcn >= 0 && cnt > 0).then_some((lcn as u64, cnt)))
+            .collect(),
+        _ => {
+            let clusters = mft_valid_len.div_ceil(cluster_size);
+            vec![(mft_start_lcn as u64, clusters)]
+        }
+    };
+
+    let estimated_records = (mft_valid_len / record_size as u64) as usize;
+    let mut records: HashMap<u64, ParsedMftRecord> =
+        HashMap::with_capacity(estimated_records.min(2_000_000));
+    let mut extension_records: Vec<ParsedMftRecord> = Vec::new();
+
+    // 2 MB chunk buffer aligned to cluster_size and record_size.
+    let align = (cluster_size as usize).max(record_size).max(sector_size);
+    let chunk_cap = ((2 * 1024 * 1024) / align).max(1) * align;
+    let mut buf = vec![0u8; chunk_cap];
+
+    let mut current_record_num = 0u64;
+    let mut total_bytes_read = 0u64;
+    let mut files_count = 0u64;
+    let mut dirs_count = 0u64;
+    let mut bytes_count = 0u64;
+
+    progress.set_current_path(format!("Reading NTFS MFT on {drive_letter}:\\ ..."));
+
+    for (lcn, cluster_count) in extents {
+        if progress.is_cancelled() || total_bytes_read >= mft_valid_len {
+            break;
+        }
+        let extent_bytes = cluster_count.saturating_mul(cluster_size);
+        let remaining_mft = mft_valid_len.saturating_sub(total_bytes_read);
+        let to_read_extent = extent_bytes.min(remaining_mft);
+        let byte_offset = lcn.saturating_mul(cluster_size);
+
+        if unsafe { SetFilePointerEx(handle, byte_offset as i64, None, FILE_BEGIN) }.is_err() {
+            return Err("Failed seeking MFT extent".to_string());
+        }
+
+        let mut extent_done = 0u64;
+        while extent_done < to_read_extent && !progress.is_cancelled() {
+            let want = ((to_read_extent - extent_done) as usize).min(buf.len());
+            // Round up to sector boundary for raw volume reads.
+            let aligned_want = want.div_ceil(sector_size) * sector_size;
+            let aligned_want = aligned_want.min(buf.len());
+
+            let mut nread = 0u32;
+            if unsafe {
+                ReadFile(
+                    handle,
+                    Some(&mut buf[..aligned_want]),
+                    Some(&mut nread),
+                    None,
+                )
+            }
+            .is_err()
+                || nread == 0
+            {
+                break;
+            }
+            let valid_bytes = (nread as usize).min(want);
+            let record_count = valid_bytes / record_size;
+
+            for i in 0..record_count {
+                let start = i * record_size;
+                let end = start + record_size;
+                let rec_id = current_record_num;
+                current_record_num += 1;
+
+                if let Some(parsed) =
+                    parse_mft_record(&mut buf[start..end], rec_id, sector_size, false)
+                {
+                    if parsed.base_record_ref != 0 {
+                        extension_records.push(parsed);
+                    } else {
+                        if parsed.is_dir {
+                            dirs_count += 1;
+                        } else {
+                            files_count += 1;
+                            bytes_count = bytes_count.saturating_add(parsed.size);
+                        }
+                        records.insert(rec_id, parsed);
+                    }
+                }
+            }
+
+            extent_done += (record_count * record_size) as u64;
+            total_bytes_read += (record_count * record_size) as u64;
+
+            progress.files_scanned.store(files_count, Ordering::Relaxed);
+            progress.dirs_scanned.store(dirs_count, Ordering::Relaxed);
+            progress.bytes_scanned.store(bytes_count, Ordering::Relaxed);
+        }
+    }
+
+    if progress.is_cancelled() {
+        return Err("Scan cancelled".to_string());
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let stats = ScanStats {
+        elapsed_ms,
+        engine: ScanEngineKind::NtfsMft,
+        cluster_size,
+        fs_name,
+        drive_total_bytes,
+        drive_free_bytes,
+        error_count: 0,
+        root_path: root.to_path_buf(),
+    };
+
+    build_tree_from_mft(records, extension_records, root, stats)
+}
+
+#[cfg(not(windows))]
+pub fn scan_ntfs_mft(_root: &Path, _progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
+    Err("Direct NTFS MFT scanning is only supported on Windows".to_string())
+}
+
+#[cfg(windows)]
+fn extract_drive_letter(path: &Path) -> Option<char> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_synthetic_record(flags: u16, attrs_payload: &[u8], usn: u16) -> Vec<u8> {
+        let mut rec = vec![0u8; 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        let usa_offset: u16 = 48;
+        let usa_count: u16 = 3; // USN + 2 sectors (512B each)
+        rec[4..6].copy_from_slice(&usa_offset.to_le_bytes());
+        rec[6..8].copy_from_slice(&usa_count.to_le_bytes());
+        let first_attr: u16 = 56;
+        rec[20..22].copy_from_slice(&first_attr.to_le_bytes());
+        rec[22..24].copy_from_slice(&flags.to_le_bytes());
+
+        let end_pos = first_attr as usize + attrs_payload.len();
+        rec[first_attr as usize..end_pos].copy_from_slice(attrs_payload);
+        rec[end_pos..end_pos + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        let used = (end_pos + 4) as u32;
+        rec[24..28].copy_from_slice(&used.to_le_bytes());
+
+        // Populate USA fixups for sector 1 (offset 510..512) and sector 2 (offset 1022..1024).
+        let orig_s1 = [rec[510], rec[511]];
+        let orig_s2 = [rec[1022], rec[1023]];
+        rec[48..50].copy_from_slice(&usn.to_le_bytes());
+        rec[50..52].copy_from_slice(&orig_s1);
+        rec[52..54].copy_from_slice(&orig_s2);
+        rec[510..512].copy_from_slice(&usn.to_le_bytes());
+        rec[1022..1024].copy_from_slice(&usn.to_le_bytes());
+        rec
+    }
+
+    fn make_filename_attr(parent_ref: u64, name: &str, namespace: u8) -> Vec<u8> {
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let val_len = 66 + utf16.len() * 2;
+        let attr_len = (24 + val_len).div_ceil(8) * 8;
+        let mut buf = vec![0u8; attr_len];
+        buf[0..4].copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+        buf[4..8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+        buf[8] = 0; // resident
+        buf[16..20].copy_from_slice(&(val_len as u32).to_le_bytes());
+        buf[20..22].copy_from_slice(&24u16.to_le_bytes());
+        buf[24..32].copy_from_slice(&parent_ref.to_le_bytes());
+        buf[24 + 64] = utf16.len() as u8;
+        buf[24 + 65] = namespace;
+        for (i, &u) in utf16.iter().enumerate() {
+            buf[24 + 66 + i * 2..24 + 66 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        buf
+    }
+
+    fn make_std_info_attr(mod_ft: u64, dos_attrs: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 72];
+        buf[0..4].copy_from_slice(&ATTR_STANDARD_INFORMATION.to_le_bytes());
+        buf[4..8].copy_from_slice(&72u32.to_le_bytes());
+        buf[8] = 0;
+        buf[16..20].copy_from_slice(&48u32.to_le_bytes());
+        buf[20..22].copy_from_slice(&24u16.to_le_bytes());
+        buf[24 + 8..24 + 16].copy_from_slice(&mod_ft.to_le_bytes());
+        buf[24 + 32..24 + 36].copy_from_slice(&dos_attrs.to_le_bytes());
+        buf
+    }
+
+    fn make_resident_data_attr(size: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 32];
+        buf[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        buf[4..8].copy_from_slice(&32u32.to_le_bytes());
+        buf[8] = 0;
+        buf[16..20].copy_from_slice(&size.to_le_bytes());
+        buf[20..22].copy_from_slice(&24u16.to_le_bytes());
+        buf
+    }
+
+    fn make_nonresident_data_attr(alloc_size: u64, real_size: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; 72];
+        buf[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        buf[4..8].copy_from_slice(&72u32.to_le_bytes());
+        buf[8] = 1; // non-resident
+        buf[40..48].copy_from_slice(&alloc_size.to_le_bytes());
+        buf[48..56].copy_from_slice(&real_size.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn usa_fixup_valid_and_corrupt() {
+        let mut rec = build_synthetic_record(MFT_FLAG_IN_USE, &[], 0x1234);
+        assert!(apply_usa_fixup(&mut rec, 512));
+
+        let mut bad = build_synthetic_record(MFT_FLAG_IN_USE, &[], 0x1234);
+        bad[510] = 0xFF; // corrupt USN marker
+        assert!(!apply_usa_fixup(&mut bad, 512));
+    }
+
+    #[test]
+    fn decode_data_runs_signed_and_sparse() {
+        // Run 1: len=0x10 (1 byte), off=+0x0100 (2 bytes) -> LCN 256, 16 clusters
+        // Run 2: len=0x05 (1 byte), sparse (off_bytes=0) -> skipped
+        // Run 3: len=0x08 (1 byte), off=-0x10 (1 byte signed 0xF0) -> LCN 240, 8 clusters
+        let runs = [0x21, 0x10, 0x00, 0x01, 0x01, 0x05, 0x11, 0x08, 0xF0, 0x00];
+        let decoded = decode_data_runs(&runs);
+        assert_eq!(decoded, vec![(256, 16), (240, 8)]);
+    }
+
+    #[test]
+    fn parse_record_prefers_win32_name_and_resident_zero_alloc() {
+        let mut attrs = Vec::new();
+        attrs.extend(make_std_info_attr(116_444_736_100_000_000, 0x20));
+        attrs.extend(make_filename_attr(5, "LONGFI~1.TXT", 2)); // DOS 8.3
+        attrs.extend(make_filename_attr(5, "LongFileName.txt", 1)); // Win32
+        attrs.extend(make_resident_data_attr(238));
+
+        let mut rec = build_synthetic_record(MFT_FLAG_IN_USE, &attrs, 0x55AA);
+        let parsed = parse_mft_record(&mut rec, 42, 512, false).expect("valid record");
+        assert!(!parsed.is_dir);
+        assert_eq!(parsed.size, 238);
+        assert_eq!(parsed.allocated, 0); // MFT-resident!
+        assert_eq!(parsed.modified, 10);
+        assert_eq!(parsed.links.len(), 1);
+        assert_eq!(parsed.links[0].name, "LongFileName.txt");
+    }
+
+    #[test]
+    fn parse_record_cloud_offline_zero_allocated() {
+        let mut attrs = Vec::new();
+        attrs.extend(make_std_info_attr(
+            116_444_736_100_000_000,
+            FILE_ATTR_RECALL_ON_DATA_ACCESS,
+        ));
+        attrs.extend(make_filename_attr(5, "cloud.mkv", 3));
+        attrs.extend(make_nonresident_data_attr(1_048_576, 1_000_000));
+
+        let mut rec = build_synthetic_record(MFT_FLAG_IN_USE, &attrs, 0x0007);
+        let parsed = parse_mft_record(&mut rec, 100, 512, false).expect("valid record");
+        assert!(parsed.is_cloud_offline);
+        assert_eq!(parsed.size, 1_000_000);
+        assert_eq!(parsed.allocated, 0);
+    }
+
+    #[test]
+    fn build_tree_deduplicates_hardlink_allocation() {
+        let mut map = HashMap::new();
+        // Dir A (rec 20) & Dir B (rec 21) under root #5
+        map.insert(
+            20,
+            ParsedMftRecord {
+                record_num: 20,
+                base_record_ref: 0,
+                is_dir: true,
+                size: 0,
+                allocated: 0,
+                has_data: false,
+                modified: 100,
+                attributes: FILE_ATTR_DIRECTORY,
+                is_compressed: false,
+                is_reparse: false,
+                is_cloud_offline: false,
+                links: vec![MftNameLink {
+                    parent_ref: 5,
+                    name: "DirA".into(),
+                    namespace: 3,
+                }],
+                data_runs: vec![],
+            },
+        );
+        map.insert(
+            21,
+            ParsedMftRecord {
+                record_num: 21,
+                base_record_ref: 0,
+                is_dir: true,
+                size: 0,
+                allocated: 0,
+                has_data: false,
+                modified: 100,
+                attributes: FILE_ATTR_DIRECTORY,
+                is_compressed: false,
+                is_reparse: false,
+                is_cloud_offline: false,
+                links: vec![MftNameLink {
+                    parent_ref: 5,
+                    name: "DirB".into(),
+                    namespace: 3,
+                }],
+                data_runs: vec![],
+            },
+        );
+        // Hardlinked file (rec 30) present in BOTH DirA and DirB
+        map.insert(
+            30,
+            ParsedMftRecord {
+                record_num: 30,
+                base_record_ref: 0,
+                is_dir: false,
+                size: 10_000,
+                allocated: 12_288,
+                has_data: true,
+                modified: 500,
+                attributes: 0,
+                is_compressed: false,
+                is_reparse: false,
+                is_cloud_offline: false,
+                links: vec![
+                    MftNameLink {
+                        parent_ref: 20,
+                        name: "shared.bin".into(),
+                        namespace: 3,
+                    },
+                    MftNameLink {
+                        parent_ref: 21,
+                        name: "shared_link.bin".into(),
+                        namespace: 3,
+                    },
+                ],
+                data_runs: vec![],
+            },
+        );
+
+        let mut tree = build_tree_from_mft(map, vec![], Path::new(r"C:\"), ScanStats::default())
+            .expect("tree built");
+        tree.recompute_aggregates();
+        // Physical allocated space counted ONCE across both hardlinks!
+        assert_eq!(tree.root_node().allocated, 12_288);
+        assert_eq!(tree.root_node().file_count, 2);
+    }
+}
