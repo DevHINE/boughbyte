@@ -14,9 +14,10 @@ Grab the latest release from [**GitHub Releases**](https://github.com/DevHINE/bo
 
 ## Highlights
 
-- **Smooth 60fps Live Progressive Streaming & `All Disks` Multi-Drive Scan**: Direct NTFS Master File Table (MFT) scanning when elevated, with automatic fallback to a parallel Win32 scanner (`FindFirstFileExW` + `rayon`). Scan a single folder/drive or click **All Disks** to scan every drive in parallel into a unified `This PC` view — the tree and treemap update smoothly at 60fps as folders are discovered.
+- **Turbo Streaming, Instant Scan Cache & NTFS USN Delta Sync**: Direct NTFS Master File Table (MFT) scanning when elevated (with parallel Win32 `FindFirstFileExW` + `rayon` fallback) plus **All Disks** unified `This PC` scanning. Repeat scans load instantly from a compact local binary cache and sync changes via NTFS USN Journal deltas while the tree and treemap stream at 60fps.
+- **Calm Resizable Layout & UI Zoom**: Clean, high-contrast tree table with smooth draggable column resizing and instant `Ctrl+` / `Ctrl-` / `Ctrl+0` interface zoom.
 - **Full Unicode & Arabic (RTL) Support**: Renders international and right-to-left (Arabic/Hebrew) file and folder names accurately across the tree, treemap, and analysis panels.
-- **Native Windows Context Menus**: Full Windows right-click Shell Context Menu inside the tree, treemap, and Top 100 views (Properties, Open With, Delete, Defender, 7-Zip, etc.) alongside BoughByte actions.
+- **Native Dark-Mode Windows Context Menus**: Full Windows right-click Shell Context Menu inside the tree, treemap, and Top 100 views (Properties, Open With, Delete, Defender, 7-Zip, etc.) styled natively in Dark/Light mode alongside BoughByte actions.
 - **Explorer Integration**: Registers `"Scan with BoughByte"` in Windows Explorer right-click menus for folders, folder backgrounds, drives, and files (per-user `HKCU`, no admin required; configurable in Setup and toggleable in **View**).
 - **Interactive Treemap, Closeable Analysis Panel & `View` Menu**: Squarified treemap, **Extensions**, **Top 100 Files**, and **File Ages** views in a closeable right-side panel (`×`), plus a unified **View** menu for panels, columns, units, expansion depth, and Dark/Light themes.
 - **Optional Admin Elevation & AppData Settings**: One-click UAC elevation (or "Always Run as Administrator") for maximum NTFS MFT speed, with preferences saved cleanly in `%APPDATA%\BoughByte\settings.json`.

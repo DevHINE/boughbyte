@@ -1,4 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static NATIVE_MENU_DARK_MODE: AtomicBool = AtomicBool::new(true);
 
 /// Custom BoughByte actions inserted at the top of the native Windows Explorer context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,16 +91,17 @@ pub(crate) fn format_explorer_command_value(exe_path: &Path, arg_placeholder: &s
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     use windows::Win32::Foundation::{
-        ERROR_CANCELLED, ERROR_CLASS_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-        ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WIN32_ERROR, WPARAM,
+        BOOL, ERROR_CANCELLED, ERROR_CLASS_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WIN32_ERROR,
+        WPARAM,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -119,7 +123,164 @@ mod imp {
         WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW,
         WS_EX_TOOLWINDOW, WS_POPUP,
     };
-    use windows::core::{Interface, PCSTR, PCWSTR, PWSTR, w};
+    use windows::core::{HRESULT, Interface, PCSTR, PCWSTR, PWSTR, s, w};
+
+    const UXTHEME_ORDINAL_ALLOW_DARK_MODE_FOR_WINDOW: usize = 133;
+    const UXTHEME_ORDINAL_SET_PREFERRED_APP_MODE: usize = 135;
+    const UXTHEME_ORDINAL_FLUSH_MENU_THEMES: usize = 136;
+
+    const PREFERRED_APP_MODE_FORCE_DARK: i32 = 2;
+    const PREFERRED_APP_MODE_FORCE_LIGHT: i32 = 3;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+
+    type RawFarProc = unsafe extern "system" fn() -> isize;
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemesFn = unsafe extern "system" fn();
+    type AllowDarkModeForWindowFn = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
+    type SetWindowThemeFn = unsafe extern "system" fn(HWND, PCWSTR, PCWSTR) -> HRESULT;
+    type DwmSetWindowAttributeFn =
+        unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
+
+    struct NativeThemeApis {
+        set_preferred_app_mode: Option<SetPreferredAppModeFn>,
+        flush_menu_themes: Option<FlushMenuThemesFn>,
+        allow_dark_mode_for_window: Option<AllowDarkModeForWindowFn>,
+        set_window_theme: Option<SetWindowThemeFn>,
+        dwm_set_window_attribute: Option<DwmSetWindowAttributeFn>,
+    }
+
+    static NATIVE_THEME_APIS: OnceLock<NativeThemeApis> = OnceLock::new();
+    static NATIVE_THEME_LOCK: Mutex<()> = Mutex::new(());
+
+    fn native_theme_apis() -> &'static NativeThemeApis {
+        NATIVE_THEME_APIS.get_or_init(|| {
+            // Keep uxtheme.dll and dwmapi.dll loaded for the lifetime of the process
+            // so resolved function pointers stay valid without repeated LoadLibrary calls.
+            let (
+                set_preferred_app_mode,
+                flush_menu_themes,
+                allow_dark_mode_for_window,
+                set_window_theme,
+            ) = match unsafe { LoadLibraryW(w!("uxtheme.dll")) } {
+                Ok(uxtheme) => unsafe {
+                    let set_mode = GetProcAddress(
+                        uxtheme,
+                        PCSTR(UXTHEME_ORDINAL_SET_PREFERRED_APP_MODE as *const u8),
+                    )
+                    .map(|f| std::mem::transmute::<RawFarProc, SetPreferredAppModeFn>(f));
+
+                    let flush = GetProcAddress(
+                        uxtheme,
+                        PCSTR(UXTHEME_ORDINAL_FLUSH_MENU_THEMES as *const u8),
+                    )
+                    .map(|f| std::mem::transmute::<RawFarProc, FlushMenuThemesFn>(f));
+
+                    let allow_win = GetProcAddress(
+                        uxtheme,
+                        PCSTR(UXTHEME_ORDINAL_ALLOW_DARK_MODE_FOR_WINDOW as *const u8),
+                    )
+                    .map(|f| std::mem::transmute::<RawFarProc, AllowDarkModeForWindowFn>(f));
+
+                    let set_win_theme = GetProcAddress(uxtheme, s!("SetWindowTheme"))
+                        .map(|f| std::mem::transmute::<RawFarProc, SetWindowThemeFn>(f));
+
+                    (set_mode, flush, allow_win, set_win_theme)
+                },
+                Err(_) => (None, None, None, None),
+            };
+
+            let dwm_set_window_attribute = match unsafe { LoadLibraryW(w!("dwmapi.dll")) } {
+                Ok(dwmapi) => unsafe {
+                    GetProcAddress(dwmapi, s!("DwmSetWindowAttribute"))
+                        .map(|f| std::mem::transmute::<RawFarProc, DwmSetWindowAttributeFn>(f))
+                },
+                Err(_) => None,
+            };
+
+            NativeThemeApis {
+                set_preferred_app_mode,
+                flush_menu_themes,
+                allow_dark_mode_for_window,
+                set_window_theme,
+                dwm_set_window_attribute,
+            }
+        })
+    }
+
+    pub(super) fn apply_app_menu_theme(dark: bool) {
+        let apis = native_theme_apis();
+        let _guard = NATIVE_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = if dark {
+            PREFERRED_APP_MODE_FORCE_DARK
+        } else {
+            PREFERRED_APP_MODE_FORCE_LIGHT
+        };
+        if let Some(set_preferred_app_mode) = apis.set_preferred_app_mode {
+            unsafe {
+                let _ = set_preferred_app_mode(mode);
+            }
+        }
+        if let Some(flush_menu_themes) = apis.flush_menu_themes {
+            unsafe {
+                flush_menu_themes();
+            }
+        }
+    }
+
+    fn apply_window_menu_theme(hwnd: HWND, dark: bool) {
+        if hwnd.is_invalid() {
+            return;
+        }
+        let apis = native_theme_apis();
+        let dark_bool = BOOL::from(dark);
+
+        if let Some(allow_dark_mode_for_window) = apis.allow_dark_mode_for_window {
+            unsafe {
+                let _ = allow_dark_mode_for_window(hwnd, dark_bool);
+            }
+        }
+
+        if let Some(set_window_theme) = apis.set_window_theme {
+            let theme_name = if dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
+            };
+            unsafe {
+                let _ = set_window_theme(hwnd, theme_name, PCWSTR::null());
+            }
+        }
+
+        if let Some(dwm_set_window_attribute) = apis.dwm_set_window_attribute {
+            let attr_ptr = (&dark_bool as *const BOOL).cast::<c_void>();
+            let attr_size = std::mem::size_of::<BOOL>() as u32;
+            unsafe {
+                let hr = dwm_set_window_attribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    attr_ptr,
+                    attr_size,
+                );
+                if hr.is_err() {
+                    let _ = dwm_set_window_attribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                        attr_ptr,
+                        attr_size,
+                    );
+                }
+            }
+        }
+
+        if let Some(flush_menu_themes) = apis.flush_menu_themes {
+            let _guard = NATIVE_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                flush_menu_themes();
+            }
+        }
+    }
 
     const CMD_ID_FIRST: u32 = 1;
     const CMD_ID_LAST: u32 = 0x6FFF;
@@ -416,6 +577,9 @@ mod imp {
     fn show_native_context_menu_sta(path: &Path, is_dir: bool) -> Result<NativeMenuResult, String> {
         let _ole = OleGuard::init()?;
 
+        let dark_mode = NATIVE_MENU_DARK_MODE.load(Ordering::SeqCst);
+        apply_app_menu_theme(dark_mode);
+
         let hmodule = unsafe { GetModuleHandleW(None) }
             .map_err(|e| format!("Failed to obtain module handle: {e}"))?;
         let hinstance = HINSTANCE::from(hmodule);
@@ -444,6 +608,8 @@ mod imp {
         }
         .map_err(|e| format!("Failed to create context menu helper window: {e}"))?;
         let _window_guard = WindowGuard(helper_hwnd);
+
+        apply_window_menu_theme(helper_hwnd, dark_mode);
 
         let populated = populate_native_menu(helper_hwnd, path, is_dir)?;
         let hmenu = populated.hmenu.0;
@@ -827,11 +993,59 @@ mod imp {
         delete_reg_tree_if_exists(HKEY_CURRENT_USER, &subkey)?;
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_dark_mode_uxtheme_roundtrip() -> Result<(), String> {
+        let apis = native_theme_apis();
+        if apis.set_preferred_app_mode.is_none() || apis.flush_menu_themes.is_none() {
+            return Err("uxtheme.dll dark-mode ordinals (135/136) unavailable".to_string());
+        }
+
+        let handle = std::thread::Builder::new()
+            .name("boughbyte-ctx-theme-test".to_string())
+            .spawn(move || -> Result<(), String> {
+                let hmodule = unsafe { GetModuleHandleW(None) }
+                    .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+                let hinstance = HINSTANCE::from(hmodule);
+                ensure_helper_window_class(hinstance)?;
+
+                let helper_hwnd = unsafe {
+                    CreateWindowExW(
+                        WS_EX_TOOLWINDOW,
+                        HELPER_CLASS_NAME,
+                        w!("BoughByte Context Menu Theme Test"),
+                        WS_POPUP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND::default(),
+                        HMENU::default(),
+                        hinstance,
+                        None,
+                    )
+                }
+                .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+                let _window_guard = WindowGuard(helper_hwnd);
+
+                apply_window_menu_theme(helper_hwnd, true);
+                apply_window_menu_theme(helper_hwnd, false);
+                apply_window_menu_theme(helper_hwnd, true);
+                Ok(())
+            })
+            .map_err(|e| format!("spawn failed: {e}"))?;
+
+        handle
+            .join()
+            .map_err(|_| "theme test thread panicked".to_string())?
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+
+    pub(super) fn apply_app_menu_theme(_dark: bool) {}
 
     pub fn show_native_context_menu(
         _path: &Path,
@@ -851,6 +1065,13 @@ mod imp {
     pub fn is_explorer_context_menu_registered() -> bool {
         false
     }
+}
+
+/// Sets whether native Windows Shell context menus (`TrackPopupMenuEx`) render in Windows 10/11
+/// Dark Mode (`true`) or Light Mode (`false`), immediately refreshing Win32 popup menu themes.
+pub fn set_native_menu_dark_mode(dark: bool) {
+    NATIVE_MENU_DARK_MODE.store(dark, Ordering::SeqCst);
+    imp::apply_app_menu_theme(dark);
 }
 
 /// Shows the native Windows Explorer right-click shell context menu for `path` at the current
@@ -978,5 +1199,21 @@ mod tests {
     #[test]
     fn hkcu_registry_helpers_roundtrip_on_isolated_temp_key() {
         imp::test_hkcu_roundtrip_isolated().expect("isolated HKCU roundtrip");
+    }
+
+    #[test]
+    fn set_native_menu_dark_mode_toggles_state_and_invokes_win32_theme_apis() {
+        set_native_menu_dark_mode(true);
+        assert!(NATIVE_MENU_DARK_MODE.load(Ordering::SeqCst));
+
+        set_native_menu_dark_mode(false);
+        assert!(!NATIVE_MENU_DARK_MODE.load(Ordering::SeqCst));
+
+        // Restore default dark mode so other tests observe dark mode.
+        set_native_menu_dark_mode(true);
+        assert!(NATIVE_MENU_DARK_MODE.load(Ordering::SeqCst));
+
+        #[cfg(windows)]
+        imp::test_dark_mode_uxtheme_roundtrip().expect("uxtheme dark-mode API roundtrip");
     }
 }

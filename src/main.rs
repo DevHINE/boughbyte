@@ -117,22 +117,24 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let settings = AppSettings::load();
+
     // Auto-elevate seamlessly before opening the window if user chose "Always Run as Administrator".
     // If user declines UAC (`Ok(false)`), continue launching normally without nagging in a loop.
-    if !boughbyte::scanner::is_elevated() && !cli.no_auto_elevate {
-        let settings = AppSettings::load();
-        if settings.always_run_as_admin
-            && let Ok(true) = boughbyte::scanner::relaunch_as_admin(cli.target_path.as_deref())
-        {
-            return Ok(());
-        }
+    if !boughbyte::scanner::is_elevated()
+        && !cli.no_auto_elevate
+        && settings.always_run_as_admin
+        && let Ok(true) = boughbyte::scanner::relaunch_as_admin(cli.target_path.as_deref())
+    {
+        return Ok(());
     }
 
+    let initial_window_size = settings.clamped_window_size();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("BoughByte — Disk Space Analyzer")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([920.0, 580.0])
+            .with_inner_size(initial_window_size)
+            .with_min_inner_size(AppSettings::MIN_WINDOW_SIZE)
             .with_icon(build_window_icon()),
         ..Default::default()
     };

@@ -109,11 +109,9 @@ pub struct Palette {
 
     pub accent: Color32,
     pub accent_soft: Color32,
-    pub accent_text: Color32,
+    pub accent_btn_bg: Color32,
+    pub accent_btn_fg: Color32,
 
-    pub bar_fill: Color32,
-    pub bar_fill_large: Color32,
-    pub bar_fill_selected: Color32,
     pub bar_inline: Color32,
     pub bar_track: Color32,
 
@@ -146,8 +144,8 @@ impl Palette {
                 bg_elevated: Color32::from_rgb(30, 34, 43),
                 bg_header: Color32::from_rgb(25, 29, 36),
                 bg_row_alt: Color32::from_rgb(23, 26, 33),
-                bg_row_hover: Color32::from_rgb(33, 38, 49),
-                bg_row_selected: Color32::from_rgba_unmultiplied(14, 165, 233, 44),
+                bg_row_hover: Color32::from_rgb(30, 35, 45),
+                bg_row_selected: Color32::from_rgb(33, 43, 56),
                 bg_input: Color32::from_rgb(15, 18, 23),
                 bg_badge: Color32::from_rgb(36, 41, 52),
 
@@ -157,17 +155,15 @@ impl Palette {
                 text_primary: Color32::from_rgb(236, 240, 246),
                 text_secondary: Color32::from_rgb(168, 178, 195),
                 text_muted: Color32::from_rgb(112, 122, 140),
-                text_compressed: Color32::from_rgb(96, 179, 250),
+                text_compressed: Color32::from_rgb(114, 174, 224),
                 text_cloud: Color32::from_rgb(138, 150, 170),
 
-                accent: Color32::from_rgb(56, 189, 248), // #38BDF8
-                accent_soft: Color32::from_rgba_unmultiplied(56, 189, 248, 30),
-                accent_text: Color32::from_rgb(10, 16, 24),
+                accent: Color32::from_rgb(52, 196, 164), // Calm BoughByte emerald-teal
+                accent_soft: Color32::from_rgba_unmultiplied(52, 196, 164, 26),
+                accent_btn_bg: Color32::from_rgb(28, 130, 108),
+                accent_btn_fg: Color32::from_rgb(242, 252, 249),
 
-                bar_fill: Color32::from_rgba_unmultiplied(56, 189, 248, 24),
-                bar_fill_large: Color32::from_rgba_unmultiplied(14, 165, 233, 38),
-                bar_fill_selected: Color32::from_rgba_unmultiplied(56, 189, 248, 28),
-                bar_inline: Color32::from_rgb(56, 189, 248),
+                bar_inline: Color32::from_rgb(46, 178, 148),
                 bar_track: Color32::from_rgb(34, 39, 49),
 
                 badge_mft_bg: Color32::from_rgb(15, 52, 42),
@@ -195,8 +191,8 @@ impl Palette {
                 bg_elevated: Color32::from_rgb(255, 255, 255),
                 bg_header: Color32::from_rgb(246, 248, 251),
                 bg_row_alt: Color32::from_rgb(249, 250, 252),
-                bg_row_hover: Color32::from_rgb(237, 242, 248),
-                bg_row_selected: Color32::from_rgba_unmultiplied(14, 165, 233, 36),
+                bg_row_hover: Color32::from_rgb(238, 242, 247),
+                bg_row_selected: Color32::from_rgb(228, 236, 244),
                 bg_input: Color32::from_rgb(255, 255, 255),
                 bg_badge: Color32::from_rgb(235, 240, 246),
 
@@ -206,17 +202,15 @@ impl Palette {
                 text_primary: Color32::from_rgb(22, 27, 36),
                 text_secondary: Color32::from_rgb(79, 89, 105),
                 text_muted: Color32::from_rgb(126, 136, 152),
-                text_compressed: Color32::from_rgb(2, 112, 204),
+                text_compressed: Color32::from_rgb(34, 108, 178),
                 text_cloud: Color32::from_rgb(115, 126, 143),
 
-                accent: Color32::from_rgb(14, 165, 233), // #0EA5E9
-                accent_soft: Color32::from_rgba_unmultiplied(14, 165, 233, 24),
-                accent_text: Color32::from_rgb(255, 255, 255),
+                accent: Color32::from_rgb(15, 146, 120), // Calm BoughByte deep emerald-teal
+                accent_soft: Color32::from_rgba_unmultiplied(15, 146, 120, 22),
+                accent_btn_bg: Color32::from_rgb(17, 138, 114),
+                accent_btn_fg: Color32::from_rgb(255, 255, 255),
 
-                bar_fill: Color32::from_rgba_unmultiplied(14, 165, 233, 22),
-                bar_fill_large: Color32::from_rgba_unmultiplied(14, 165, 233, 36),
-                bar_fill_selected: Color32::from_rgba_unmultiplied(14, 165, 233, 24),
-                bar_inline: Color32::from_rgb(14, 165, 233),
+                bar_inline: Color32::from_rgb(22, 158, 132),
                 bar_track: Color32::from_rgb(228, 233, 240),
 
                 badge_mft_bg: Color32::from_rgb(209, 250, 229),

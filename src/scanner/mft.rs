@@ -3,7 +3,6 @@ use crate::model::{
     FILE_ATTR_RECALL_ON_OPEN, FILE_ATTR_REPARSE_POINT, FsNode, NodeId, ScanEngineKind,
     ScanProgress, ScanStats, ScanTree, SortColumn, SortDir, filetime_to_unix_secs,
 };
-use crate::scanner::analytics::compute_analytics;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -23,13 +22,44 @@ const MFT_FLAG_IN_USE: u16 = 0x0001;
 const MFT_FLAG_DIRECTORY: u16 = 0x0002;
 
 #[cfg(windows)]
-const MFT_READ_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const MFT_READ_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(windows)]
-const MFT_FIRST_SNAPSHOT_MS: u64 = 40;
-const MFT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 70;
+const MFT_PIPELINE_DEPTH: usize = 4;
+#[cfg(windows)]
+const MFT_FIRST_SNAPSHOT_MS: u64 = 60;
+const MFT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 60;
+const MFT_MEDIUM_SNAPSHOT_INTERVAL_MS: u64 = 120;
+const MFT_LARGE_SNAPSHOT_INTERVAL_MS: u64 = 180;
 const MFT_MAX_SNAPSHOT_INTERVAL_MS: u64 = 220;
 #[cfg(windows)]
 const MFT_PROGRESS_FLUSH_STRIDE: usize = 256;
+
+#[inline]
+fn utf16_to_string_fast(slice: &[u16]) -> String {
+    if slice.iter().all(|&c| c < 0x80) {
+        let mut s = String::with_capacity(slice.len());
+        for &c in slice {
+            s.push(c as u8 as char);
+        }
+        s
+    } else {
+        String::from_utf16_lossy(slice)
+    }
+}
+
+#[inline]
+fn adaptive_mft_snapshot_delay(node_count: usize, build_ms: u64) -> u64 {
+    let adaptive_min = if node_count >= 250_000 {
+        MFT_LARGE_SNAPSHOT_INTERVAL_MS
+    } else if node_count >= 50_000 {
+        MFT_MEDIUM_SNAPSHOT_INTERVAL_MS
+    } else {
+        MFT_MIN_SNAPSHOT_INTERVAL_MS
+    };
+    build_ms
+        .saturating_mul(2)
+        .clamp(adaptive_min, MFT_MAX_SNAPSHOT_INTERVAL_MS)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct MftNameLink {
@@ -240,7 +270,7 @@ pub(crate) fn parse_mft_record(
                         ) {
                             *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
                         }
-                        let name = String::from_utf16_lossy(&utf16_stack[..name_chars]);
+                        let name = utf16_to_string_fast(&utf16_stack[..name_chars]);
                         upsert_name_link(
                             &mut links,
                             MftNameLink {
@@ -484,6 +514,43 @@ fn merge_extension_into_base(base: &mut ParsedMftRecord, ext: ParsedMftRecord) {
     }
 }
 
+/// Merges extension MFT records into `records` while incrementally patching an already-built
+/// `live_children` adjacency map so streaming MFT scans avoid rebuilding the full map from scratch.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn merge_extensions_with_live_children(
+    records: &mut [Option<ParsedMftRecord>],
+    extensions: Vec<ParsedMftRecord>,
+    live_children: &mut HashMap<u64, Vec<(u64, String)>>,
+) {
+    for ext in extensions {
+        let Some(Some(base)) = records.get_mut(ext.base_record_ref as usize) else {
+            continue;
+        };
+        let has_ext_links = !ext.links.is_empty();
+        if has_ext_links && base.record_num >= 16 {
+            let rec_num = base.record_num;
+            for old_link in &base.links {
+                if old_link.parent_ref != rec_num
+                    && let Some(siblings) = live_children.get_mut(&old_link.parent_ref)
+                {
+                    siblings.retain(|(cid, _)| *cid != rec_num);
+                }
+            }
+            merge_extension_into_base(base, ext);
+            for link in &base.links {
+                if link.parent_ref != rec_num {
+                    live_children
+                        .entry(link.parent_ref)
+                        .or_default()
+                        .push((rec_num, link.name.clone()));
+                }
+            }
+        } else {
+            merge_extension_into_base(base, ext);
+        }
+    }
+}
+
 pub(crate) struct MftStreamState<'a, F> {
     pub started: Instant,
     pub emit_snapshots: bool,
@@ -642,16 +709,14 @@ where
             if elapsed >= stream.next_snapshot_ms {
                 let snap_started = Instant::now();
                 let mut snap = tree.clone();
+                let node_count = snap.nodes.len();
                 snap.stats.elapsed_ms = elapsed;
                 snap.stats.is_partial = true;
                 snap.recompute_aggregates();
                 snap.sort_children(SortColumn::Allocated, SortDir::Desc);
-                snap.analytics = compute_analytics(&snap);
                 (stream.on_snapshot)(snap);
                 let build_ms = snap_started.elapsed().as_millis() as u64;
-                let delay = build_ms
-                    .saturating_mul(2)
-                    .clamp(MFT_MIN_SNAPSHOT_INTERVAL_MS, MFT_MAX_SNAPSHOT_INTERVAL_MS);
+                let delay = adaptive_mft_snapshot_delay(node_count, build_ms);
                 stream.next_snapshot_ms = stream
                     .started
                     .elapsed()
@@ -710,8 +775,8 @@ pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTre
     scan_ntfs_mft_impl(root, progress, false, &|_| {})
 }
 
-/// Direct NTFS MFT scan with 4 MB aligned sequential reads, parallel chunk parsing,
-/// pre-allocated dense record storage, and progressive live `ScanTree` snapshots.
+/// Direct NTFS MFT scan with pipelined 16 MB aligned sequential reads, all-core parallel
+/// chunk parsing, pre-allocated dense record storage, and progressive live `ScanTree` snapshots.
 pub fn try_scan_mft_streaming<F>(
     root: &Path,
     progress: Arc<ScanProgress>,
@@ -738,6 +803,7 @@ where
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::Ordering;
+    use std::sync::mpsc::sync_channel;
     use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_BEGIN, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -746,6 +812,27 @@ where
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
     use windows::core::PCWSTR;
+
+    struct SendHandle(HANDLE);
+    // SAFETY: Ownership of the Win32 raw volume HANDLE is transferred exclusively to the
+    // dedicated sequential reader thread; no concurrent access to the handle ever occurs.
+    unsafe impl Send for SendHandle {}
+
+    struct HandleGuard(SendHandle);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0.0);
+            }
+        }
+    }
+
+    struct RawMftChunk {
+        buf: Vec<u8>,
+        parse_bytes: usize,
+        base_rec_id: u64,
+        record_count: usize,
+    }
 
     let started = Instant::now();
     let drive_letter = extract_drive_letter(root)
@@ -780,21 +867,13 @@ where
         return Err(format!("Invalid volume handle for {vol_path}"));
     }
 
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-    let _guard = HandleGuard(handle);
+    let guard = HandleGuard(SendHandle(handle));
 
     let mut vol_data = NTFS_VOLUME_DATA_BUFFER::default();
     let mut bytes_returned = 0u32;
     unsafe {
         DeviceIoControl(
-            handle,
+            guard.0.0,
             FSCTL_GET_NTFS_VOLUME_DATA,
             None,
             0,
@@ -823,10 +902,10 @@ where
     let read_zero_len = record_size.max(cluster_size as usize).min(64 * 1024);
     let mut rec0_buf = vec![0u8; read_zero_len];
     unsafe {
-        SetFilePointerEx(handle, mft_zero_offset as i64, None, FILE_BEGIN)
+        SetFilePointerEx(guard.0.0, mft_zero_offset as i64, None, FILE_BEGIN)
             .map_err(|e| format!("Failed seeking to MFT start: {e}"))?;
         let mut nread = 0u32;
-        ReadFile(handle, Some(&mut rec0_buf), Some(&mut nread), None)
+        ReadFile(guard.0.0, Some(&mut rec0_buf), Some(&mut nread), None)
             .map_err(|e| format!("Failed reading MFT record #0: {e}"))?;
         if (nread as usize) < record_size {
             return Err("Short read on MFT record #0".to_string());
@@ -858,109 +937,209 @@ where
         HashMap::new()
     };
 
-    // 4 MB chunk buffer aligned to cluster_size, record_size, and sector_size.
+    // 16 MB chunk buffers aligned to cluster_size, record_size, and sector_size,
+    // capped to the actual MFT size on small volumes and recycled across reads.
     let align = (cluster_size as usize).max(record_size).max(sector_size);
-    let chunk_cap = (MFT_READ_BUFFER_BYTES / align).max(1) * align;
-    let mut buf = vec![0u8; chunk_cap];
+    let target_buf_bytes = usize::try_from(mft_valid_len)
+        .unwrap_or(usize::MAX)
+        .min(MFT_READ_BUFFER_BYTES)
+        .max(align);
+    let chunk_cap = target_buf_bytes.div_ceil(align) * align;
 
-    let mut current_record_num = 0u64;
-    let mut total_bytes_read = 0u64;
+    // Scoped all-core rayon pool for parallel MFT record parsing; dropped immediately after parsing
+    // so zero background threads or idle CPU remain once the scan finishes.
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+    let parse_threads = logical_cpus.clamp(2, 64);
+    let parse_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(parse_threads)
+        .thread_name(|i| format!("bb-mft-{i}"))
+        .build();
+
     let mut files_count = 0u64;
     let mut dirs_count = 0u64;
-    let mut bytes_count = 0u64;
     let mut next_snapshot_ms = MFT_FIRST_SNAPSHOT_MS;
 
     progress.set_current_path(format!("Reading NTFS MFT on {drive_letter}:\\ ..."));
 
-    for (lcn, cluster_count) in extents {
-        if progress.is_cancelled() || total_bytes_read >= mft_valid_len {
-            break;
-        }
-        let extent_bytes = cluster_count.saturating_mul(cluster_size);
-        let remaining_mft = mft_valid_len.saturating_sub(total_bytes_read);
-        let to_read_extent = extent_bytes.min(remaining_mft);
-        let byte_offset = lcn.saturating_mul(cluster_size);
+    // Pipeline raw 16 MB disk I/O (dedicated reader thread) with all-core CPU parsing (rayon pool)
+    // via a bounded sync_channel(4) plus a non-blocking buffer-recycling channel.
+    let reader_result: Result<(), String> = std::thread::scope(|scope| {
+        let (raw_tx, raw_rx) = sync_channel::<RawMftChunk>(MFT_PIPELINE_DEPTH);
+        let (buf_tx, buf_rx) = sync_channel::<Vec<u8>>(MFT_PIPELINE_DEPTH + 2);
+        let reader_progress = Arc::clone(&progress);
 
-        if unsafe { SetFilePointerEx(handle, byte_offset as i64, None, FILE_BEGIN) }.is_err() {
-            return Err("Failed seeking MFT extent".to_string());
-        }
+        let reader_handle = scope.spawn(move || -> Result<(), String> {
+            let _guard = guard;
+            let vol_handle = _guard.0.0;
+            let mut current_record_num = 0u64;
+            let mut total_bytes_read = 0u64;
 
-        let mut extent_done = 0u64;
-        while extent_done < to_read_extent && !progress.is_cancelled() {
-            let want = ((to_read_extent - extent_done) as usize).min(buf.len());
-            // Round up to sector boundary for raw volume reads.
-            let aligned_want = (want.div_ceil(sector_size) * sector_size).min(buf.len());
+            for (lcn, cluster_count) in extents {
+                if reader_progress.is_cancelled() || total_bytes_read >= mft_valid_len {
+                    break;
+                }
+                let extent_bytes = cluster_count.saturating_mul(cluster_size);
+                let remaining_mft = mft_valid_len.saturating_sub(total_bytes_read);
+                let to_read_extent = extent_bytes.min(remaining_mft);
+                let byte_offset = lcn.saturating_mul(cluster_size);
 
-            let mut nread = 0u32;
-            if unsafe {
-                ReadFile(
-                    handle,
-                    Some(&mut buf[..aligned_want]),
-                    Some(&mut nread),
-                    None,
-                )
+                if unsafe { SetFilePointerEx(vol_handle, byte_offset as i64, None, FILE_BEGIN) }
+                    .is_err()
+                {
+                    return Err("Failed seeking MFT extent".to_string());
+                }
+
+                let mut extent_done = 0u64;
+                while extent_done < to_read_extent && !reader_progress.is_cancelled() {
+                    let mut buf = buf_rx.try_recv().unwrap_or_else(|_| vec![0u8; chunk_cap]);
+                    let want = ((to_read_extent - extent_done) as usize).min(buf.len());
+                    // Round up to sector boundary for raw volume reads.
+                    let aligned_want = (want.div_ceil(sector_size) * sector_size).min(buf.len());
+
+                    let mut nread = 0u32;
+                    if unsafe {
+                        ReadFile(
+                            vol_handle,
+                            Some(&mut buf[..aligned_want]),
+                            Some(&mut nread),
+                            None,
+                        )
+                    }
+                    .is_err()
+                        || nread == 0
+                    {
+                        break;
+                    }
+
+                    let valid_bytes = (nread as usize).min(want);
+                    let record_count = valid_bytes / record_size;
+                    if record_count == 0 {
+                        break;
+                    }
+                    let parse_bytes = record_count * record_size;
+                    let base_rec_id = current_record_num;
+
+                    current_record_num += record_count as u64;
+                    extent_done += parse_bytes as u64;
+                    total_bytes_read += parse_bytes as u64;
+
+                    let chunk = RawMftChunk {
+                        buf,
+                        parse_bytes,
+                        base_rec_id,
+                        record_count,
+                    };
+                    if raw_tx.send(chunk).is_err() {
+                        // Consumer exited early (cancelled).
+                        return Ok(());
+                    }
+                }
             }
-            .is_err()
-                || nread == 0
-            {
+
+            Ok(())
+        });
+
+        let sub_chunk_bytes = record_size.saturating_mul(MFT_PROGRESS_FLUSH_STRIDE);
+
+        while let Ok(mut chunk) = raw_rx.recv() {
+            if progress.is_cancelled() {
                 break;
             }
-            let valid_bytes = (nread as usize).min(want);
-            let record_count = valid_bytes / record_size;
-            let parse_bytes = record_count * record_size;
-            let base_rec_id = current_record_num;
 
-            // Parse the 4 MB chunk in parallel across all CPU cores!
-            let parsed_chunk: Vec<Option<ParsedMftRecord>> = buf[..parse_bytes]
-                .par_chunks_mut(record_size)
-                .enumerate()
-                .map(|(i, slot)| parse_mft_record(slot, base_rec_id + i as u64, sector_size, false))
-                .collect();
+            let progress_ref = &progress;
+            let parse_buf = &mut chunk.buf[..chunk.parse_bytes];
+            let base_rec_id = chunk.base_rec_id;
+            let mut parse_fn = || {
+                parse_buf
+                    .par_chunks_mut(sub_chunk_bytes)
+                    .enumerate()
+                    .map(|(sub_idx, sub_slice)| {
+                        let sub_base_id =
+                            base_rec_id + (sub_idx * MFT_PROGRESS_FLUSH_STRIDE) as u64;
+                        let sub_count = sub_slice.len() / record_size;
+                        let mut out = Vec::with_capacity(sub_count);
+                        let mut local_files = 0u64;
+                        let mut local_dirs = 0u64;
+                        let mut local_bytes = 0u64;
 
-            current_record_num += record_count as u64;
-            records.reserve(record_count);
-
-            for (chunk_idx, parsed_opt) in parsed_chunk.into_iter().enumerate() {
-                if let Some(parsed) = parsed_opt {
-                    if parsed.base_record_ref != 0 {
-                        records.push(None);
-                        extension_records.push(parsed);
-                    } else {
-                        if parsed.is_dir {
-                            dirs_count += 1;
-                        } else {
-                            files_count += 1;
-                            bytes_count = bytes_count.saturating_add(parsed.size);
-                        }
-                        if emit_snapshots && parsed.record_num >= 16 {
-                            for link in &parsed.links {
-                                if link.parent_ref != parsed.record_num {
-                                    live_children
-                                        .entry(link.parent_ref)
-                                        .or_default()
-                                        .push((parsed.record_num, link.name.clone()));
+                        for (i, slot) in sub_slice.chunks_exact_mut(record_size).enumerate() {
+                            let parsed_opt =
+                                parse_mft_record(slot, sub_base_id + i as u64, sector_size, false);
+                            if let Some(ref parsed) = parsed_opt
+                                && parsed.base_record_ref == 0
+                            {
+                                if parsed.is_dir {
+                                    local_dirs += 1;
+                                } else {
+                                    local_files += 1;
+                                    local_bytes = local_bytes.saturating_add(parsed.size);
                                 }
                             }
+                            out.push(parsed_opt);
                         }
-                        records.push(Some(parsed));
-                    }
-                } else {
-                    records.push(None);
-                }
 
-                if (chunk_idx + 1).is_multiple_of(MFT_PROGRESS_FLUSH_STRIDE) {
-                    progress.files_scanned.store(files_count, Ordering::Relaxed);
-                    progress.dirs_scanned.store(dirs_count, Ordering::Relaxed);
-                    progress.bytes_scanned.store(bytes_count, Ordering::Relaxed);
+                        // Flush progress atomics live every 256 parsed records across all cores!
+                        if local_files > 0 {
+                            progress_ref
+                                .files_scanned
+                                .fetch_add(local_files, Ordering::Relaxed);
+                        }
+                        if local_dirs > 0 {
+                            progress_ref
+                                .dirs_scanned
+                                .fetch_add(local_dirs, Ordering::Relaxed);
+                        }
+                        if local_bytes > 0 {
+                            progress_ref
+                                .bytes_scanned
+                                .fetch_add(local_bytes, Ordering::Relaxed);
+                        }
+
+                        out
+                    })
+                    .collect::<Vec<Vec<Option<ParsedMftRecord>>>>()
+            };
+
+            let parsed_sub_chunks = match &parse_pool {
+                Ok(pool) => pool.install(parse_fn),
+                Err(_) => parse_fn(),
+            };
+
+            // Return the 16 MB buffer immediately to the reader thread to avoid re-allocation.
+            let _ = buf_tx.try_send(chunk.buf);
+
+            records.reserve(chunk.record_count);
+            for sub_chunk in parsed_sub_chunks {
+                for parsed_opt in sub_chunk {
+                    if let Some(parsed) = parsed_opt {
+                        if parsed.base_record_ref != 0 {
+                            records.push(None);
+                            extension_records.push(parsed);
+                        } else {
+                            if parsed.is_dir {
+                                dirs_count += 1;
+                            } else {
+                                files_count += 1;
+                            }
+                            if emit_snapshots && parsed.record_num >= 16 {
+                                for link in &parsed.links {
+                                    if link.parent_ref != parsed.record_num {
+                                        live_children
+                                            .entry(link.parent_ref)
+                                            .or_default()
+                                            .push((parsed.record_num, link.name.clone()));
+                                    }
+                                }
+                            }
+                            records.push(Some(parsed));
+                        }
+                    } else {
+                        records.push(None);
+                    }
                 }
             }
-
-            extent_done += parse_bytes as u64;
-            total_bytes_read += parse_bytes as u64;
-
-            progress.files_scanned.store(files_count, Ordering::Relaxed);
-            progress.dirs_scanned.store(dirs_count, Ordering::Relaxed);
-            progress.bytes_scanned.store(bytes_count, Ordering::Relaxed);
 
             // Emit progressive live snapshot during MFT streaming so folders fill in live!
             if emit_snapshots && !progress.is_cancelled() {
@@ -985,36 +1164,43 @@ where
                         next_snapshot_ms: u64::MAX,
                         on_snapshot: &noop,
                     };
+                    let mut node_count = (files_count + dirs_count) as usize;
                     if let Ok(mut snap) = assemble_tree_from_dense(
                         &records,
                         &live_children,
                         root,
                         partial_stats,
-                        (files_count + dirs_count) as usize,
+                        node_count,
                         &mut snap_stream,
                     ) {
+                        node_count = snap.nodes.len();
                         snap.recompute_aggregates();
                         snap.sort_children(SortColumn::Allocated, SortDir::Desc);
-                        snap.analytics = compute_analytics(&snap);
                         on_snapshot(snap);
                     }
                     let build_ms = snap_started.elapsed().as_millis() as u64;
-                    let delay = build_ms
-                        .saturating_mul(2)
-                        .clamp(MFT_MIN_SNAPSHOT_INTERVAL_MS, MFT_MAX_SNAPSHOT_INTERVAL_MS);
+                    let delay = adaptive_mft_snapshot_delay(node_count, build_ms);
                     next_snapshot_ms =
                         started.elapsed().as_millis().saturating_add(delay as u128) as u64;
                 }
             }
         }
-    }
+
+        // Drop dedicated parse pool, receivers, and recycle sender BEFORE joining reader so
+        // cancellation never blocks and all worker threads exit immediately.
+        drop(parse_pool);
+        drop(raw_rx);
+        drop(buf_tx);
+
+        reader_handle
+            .join()
+            .unwrap_or_else(|_| Err("MFT reader thread panicked".to_string()))
+    });
 
     if progress.is_cancelled() {
         return Err("Scan cancelled".to_string());
     }
-
-    // Free incremental live map before final clean assembly.
-    drop(live_children);
+    reader_result?;
 
     progress.set_current_path(format!(
         "Assembling directory tree for {} ...",
@@ -1040,7 +1226,23 @@ where
         next_snapshot_ms,
         on_snapshot,
     };
-    build_tree_from_dense_mft(&mut records, extension_records, root, stats, &mut stream)
+
+    if emit_snapshots {
+        // Reuse the incrementally populated `live_children` map after merging extension records
+        // to avoid a redundant O(N) HashMap rebuild across all MFT records.
+        merge_extensions_with_live_children(&mut records, extension_records, &mut live_children);
+        assemble_tree_from_dense(
+            &records,
+            &live_children,
+            root,
+            stats,
+            (files_count + dirs_count) as usize,
+            &mut stream,
+        )
+    } else {
+        drop(live_children);
+        build_tree_from_dense_mft(&mut records, extension_records, root, stats, &mut stream)
+    }
 }
 
 #[cfg(not(windows))]
@@ -1388,5 +1590,129 @@ mod tests {
         assert_eq!(tree.root_node().file_count, 2);
         assert_eq!(tree.root_node().folder_count, 2);
         assert_eq!(tree.root_node().allocated, 8_192);
+    }
+
+    #[test]
+    fn merge_extensions_patches_live_children_and_partial_snapshots_skip_analytics() {
+        let mut dense: Vec<Option<ParsedMftRecord>> = vec![None; 600];
+        let mut live_children: HashMap<u64, Vec<(u64, String)>> = HashMap::new();
+
+        // Create 300 non-empty directories so assemble_tree_from_dense hits the 256-dir snapshot trigger.
+        for rec_id in 20u64..320u64 {
+            let name = format!("Dir_{rec_id}");
+            dense[rec_id as usize] = Some(ParsedMftRecord {
+                record_num: rec_id,
+                base_record_ref: 0,
+                is_dir: true,
+                size: 0,
+                allocated: 0,
+                has_data: false,
+                modified: 100,
+                attributes: FILE_ATTR_DIRECTORY,
+                is_compressed: false,
+                is_reparse: false,
+                is_cloud_offline: false,
+                links: vec![MftNameLink {
+                    parent_ref: 5,
+                    name: name.clone(),
+                    namespace: 3,
+                }],
+                data_runs: vec![],
+            });
+            live_children.entry(5).or_default().push((rec_id, name));
+            // Ensure each directory has an entry in `live_children` so the assembly loop processes it.
+            live_children.entry(rec_id).or_default();
+        }
+
+        // Base file record with initial DOS 8.3 name; extension record upgrades to Win32 name + size.
+        dense[400] = Some(ParsedMftRecord {
+            record_num: 400,
+            base_record_ref: 0,
+            is_dir: false,
+            size: 0,
+            allocated: 0,
+            has_data: false,
+            modified: 200,
+            attributes: 0,
+            is_compressed: false,
+            is_reparse: false,
+            is_cloud_offline: false,
+            links: vec![MftNameLink {
+                parent_ref: 20,
+                name: "SHORT~1.BIN".into(),
+                namespace: 2,
+            }],
+            data_runs: vec![],
+        });
+        live_children
+            .entry(20)
+            .or_default()
+            .push((400, "SHORT~1.BIN".into()));
+
+        let ext = ParsedMftRecord {
+            record_num: 401,
+            base_record_ref: 400,
+            is_dir: false,
+            size: 16_000,
+            allocated: 16_384,
+            has_data: true,
+            modified: 200,
+            attributes: 0,
+            is_compressed: false,
+            is_reparse: false,
+            is_cloud_offline: false,
+            links: vec![MftNameLink {
+                parent_ref: 20,
+                name: "UpgradedLongName.bin".into(),
+                namespace: 1,
+            }],
+            data_runs: vec![],
+        };
+
+        merge_extensions_with_live_children(&mut dense, vec![ext], &mut live_children);
+
+        let snaps = std::sync::Mutex::new(Vec::new());
+        let on_snap = |snap: ScanTree| {
+            snaps.lock().unwrap().push((
+                snap.stats.is_partial,
+                snap.analytics.extensions.is_empty(),
+                snap.analytics.top_files.is_empty(),
+            ));
+        };
+        let mut stream = MftStreamState {
+            started: Instant::now(),
+            emit_snapshots: true,
+            next_snapshot_ms: 0,
+            on_snapshot: &on_snap,
+        };
+        let mut tree = assemble_tree_from_dense(
+            &dense,
+            &live_children,
+            Path::new(r"C:\"),
+            ScanStats::default(),
+            301,
+            &mut stream,
+        )
+        .expect("assembled tree");
+        tree.recompute_aggregates();
+
+        let recorded = snaps.lock().unwrap();
+        assert!(
+            !recorded.is_empty(),
+            "expected at least one partial snapshot"
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|&(is_partial, ext_empty, top_empty)| is_partial && ext_empty && top_empty),
+            "partial MFT snapshots must set is_partial=true and skip compute_analytics"
+        );
+        assert_eq!(tree.root_node().file_count, 1);
+        assert_eq!(tree.root_node().allocated, 16_384);
+        assert!(
+            tree.find_by_path(Path::new(r"C:\Dir_20\UpgradedLongName.bin"))
+                .is_some(),
+            "extension link upgrade should be reflected in live_children"
+        );
     }
 }

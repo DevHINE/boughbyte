@@ -18,6 +18,91 @@ use std::path::Path;
 const ROW_HEIGHT: f32 = 25.0;
 const HEADER_HEIGHT: f32 = 28.0;
 const INDENT_STEP: f32 = 16.0;
+pub const MIN_NAME_WIDTH: f32 = 160.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnWidths {
+    pub size: f32,
+    pub allocated: f32,
+    pub percent: f32,
+    pub files: f32,
+    pub folders: f32,
+    pub modified: f32,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            size: 80.0,
+            allocated: 86.0,
+            percent: 92.0,
+            files: 66.0,
+            folders: 66.0,
+            modified: 136.0,
+        }
+    }
+}
+
+impl ColumnWidths {
+    pub fn bounds(col: SortColumn) -> (f32, f32) {
+        match col {
+            SortColumn::Name => (MIN_NAME_WIDTH, 2000.0),
+            SortColumn::Size => (56.0, 200.0),
+            SortColumn::Allocated => (64.0, 200.0),
+            SortColumn::Percent => (68.0, 220.0),
+            SortColumn::Files => (50.0, 180.0),
+            SortColumn::Folders => (52.0, 180.0),
+            SortColumn::Modified => (90.0, 240.0),
+        }
+    }
+
+    pub fn get(&self, col: SortColumn) -> f32 {
+        match col {
+            SortColumn::Name => MIN_NAME_WIDTH,
+            SortColumn::Size => self.size,
+            SortColumn::Allocated => self.allocated,
+            SortColumn::Percent => self.percent,
+            SortColumn::Files => self.files,
+            SortColumn::Folders => self.folders,
+            SortColumn::Modified => self.modified,
+        }
+    }
+
+    pub fn set(&mut self, col: SortColumn, width: f32) {
+        let (min_w, max_w) = Self::bounds(col);
+        let fallback = Self::default().get(col);
+        let clamped = if width.is_finite() {
+            width.clamp(min_w, max_w)
+        } else {
+            fallback
+        };
+        match col {
+            SortColumn::Name => {}
+            SortColumn::Size => self.size = clamped,
+            SortColumn::Allocated => self.allocated = clamped,
+            SortColumn::Percent => self.percent = clamped,
+            SortColumn::Files => self.files = clamped,
+            SortColumn::Folders => self.folders = clamped,
+            SortColumn::Modified => self.modified = clamped,
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        for col in [
+            SortColumn::Size,
+            SortColumn::Allocated,
+            SortColumn::Percent,
+            SortColumn::Files,
+            SortColumn::Folders,
+            SortColumn::Modified,
+        ] {
+            let v = self.get(col);
+            self.set(col, v);
+        }
+        self
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +147,9 @@ pub enum TreeAction {
     RescanAllDisks,
     ExpandAll,
     SortChanged(SortColumn, SortDir),
+    ColumnWidthsChanged,
+    ColumnWidthsDragStopped,
+    ColumnWidthsReset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,6 +653,7 @@ impl TreeViewState {
         display_mode: DisplayMode,
         size_unit: SizeUnit,
         visible_cols: VisibleColumns,
+        column_widths: &mut ColumnWidths,
         filter_text: &str,
         dt: f32,
         is_scanning: bool,
@@ -593,10 +682,20 @@ impl TreeViewState {
         }
 
         let total_w = ui.available_width();
-        let cols = ColumnLayout::compute(total_w, visible_cols);
+        let mut cols = ColumnLayout::compute(total_w, visible_cols, *column_widths);
 
-        // Sticky Column Header
-        if let Some((col, dir)) = self.render_header(ui, &cols, palette, display_mode) {
+        // Sticky Column Header with interactive draggable column resizers
+        let hdr_outcome = self.render_header(ui, &cols, column_widths, palette, display_mode);
+        if hdr_outcome.reset {
+            cols = ColumnLayout::compute(total_w, visible_cols, *column_widths);
+            action = TreeAction::ColumnWidthsReset;
+        } else if hdr_outcome.drag_stopped {
+            cols = ColumnLayout::compute(total_w, visible_cols, *column_widths);
+            action = TreeAction::ColumnWidthsDragStopped;
+        } else if hdr_outcome.widths_changed {
+            cols = ColumnLayout::compute(total_w, visible_cols, *column_widths);
+            action = TreeAction::ColumnWidthsChanged;
+        } else if let Some((col, dir)) = hdr_outcome.sort_clicked {
             self.sort_col = col;
             self.sort_dir = dir;
             self.dirty = true;
@@ -885,10 +984,11 @@ impl TreeViewState {
         &self,
         ui: &mut Ui,
         cols: &ColumnLayout,
+        column_widths: &mut ColumnWidths,
         palette: &Palette,
         display_mode: DisplayMode,
-    ) -> Option<(SortColumn, SortDir)> {
-        let mut clicked_sort: Option<(SortColumn, SortDir)> = None;
+    ) -> HeaderOutcome {
+        let mut outcome = HeaderOutcome::default();
 
         Frame::NONE
             .fill(palette.bg_header)
@@ -907,7 +1007,7 @@ impl TreeViewState {
                     Stroke::new(1.0_f32, palette.border_subtle),
                 );
 
-                let defs: &[(SortColumn, &str, f32, f32, bool)] = &[
+                let all_defs: [(SortColumn, &str, f32, f32, bool); 7] = [
                     (SortColumn::Name, "Name", cols.x_name, cols.w_name, false),
                     (SortColumn::Size, "Size", cols.x_size, cols.w_size, true),
                     (
@@ -941,16 +1041,72 @@ impl TreeViewState {
                     ),
                 ];
 
-                for &(col, label, x, w, right_align) in defs {
-                    if w <= 0.0 {
-                        continue;
+                let visible_defs: Vec<(SortColumn, &str, f32, f32, bool)> = all_defs
+                    .into_iter()
+                    .filter(|&(_, _, _, w, _)| w > 0.0)
+                    .collect();
+                let vis_count = visible_defs.len();
+
+                // First: interact with column sort headers (shrunk by 4px on divider sides so
+                // dragging a divider NEVER accidentally triggers a column sort click).
+                let mut any_divider_active = false;
+                let mut divider_states: Vec<(Pos2, bool)> = Vec::with_capacity(vis_count);
+
+                // Register divider interactions first so resize cursor & drag take priority cleanly.
+                for idx in 1..vis_count {
+                    let left_col = visible_defs[idx - 1].0;
+                    let right_col = visible_defs[idx].0;
+                    let div_x = rect.left() + visible_defs[idx].2;
+                    let div_rect = Rect::from_center_size(
+                        Pos2::new(div_x, rect.center().y),
+                        Vec2::new(8.0, HEADER_HEIGHT),
+                    );
+                    let div_resp = ui.interact(
+                        div_rect,
+                        ui.id().with(("col_div", left_col as u8, right_col as u8)),
+                        Sense::click_and_drag(),
+                    );
+                    let active = div_resp.hovered() || div_resp.dragged();
+                    if active {
+                        any_divider_active = true;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
+                    if div_resp.double_clicked() {
+                        *column_widths = ColumnWidths::default();
+                        outcome.reset = true;
+                    } else if div_resp.dragged() {
+                        let dx = div_resp.drag_delta().x;
+                        if apply_column_divider_drag(column_widths, cols, left_col, right_col, dx) {
+                            outcome.widths_changed = true;
+                        }
+                    }
+                    if div_resp.drag_stopped() {
+                        outcome.drag_stopped = true;
+                    }
+                    if div_resp.hovered() && !div_resp.dragged() {
+                        div_resp.on_hover_text(
+                            "Drag to resize column  •  Double-click to reset widths",
+                        );
+                    }
+                    divider_states.push((Pos2::new(div_x, rect.top()), active));
+                }
+
+                for (idx, &(col, label, x, w, right_align)) in visible_defs.iter().enumerate() {
                     let cell = Rect::from_min_size(
                         Pos2::new(rect.left() + x, rect.top()),
                         Vec2::new(w, HEADER_HEIGHT),
                     );
-                    let resp = ui.interact(cell, ui.id().with(("hdr", col as u8)), Sense::click());
-                    if resp.hovered() {
+                    let left_pad = if idx > 0 { 4.0 } else { 0.0 };
+                    let right_pad = if idx + 1 < vis_count { 4.0 } else { 0.0 };
+                    let click_left = cell.left() + left_pad;
+                    let click_right = (cell.right() - right_pad).max(click_left + 1.0);
+                    let click_cell = Rect::from_min_max(
+                        Pos2::new(click_left, cell.top()),
+                        Pos2::new(click_right, cell.bottom()),
+                    );
+                    let resp =
+                        ui.interact(click_cell, ui.id().with(("hdr", col as u8)), Sense::click());
+                    if resp.hovered() && !any_divider_active {
                         painter.rect_filled(cell, CornerRadius::ZERO, palette.bg_row_hover);
                     }
 
@@ -968,13 +1124,19 @@ impl TreeViewState {
                         palette.text_secondary
                     };
 
+                    let text_clip = Rect::from_min_max(
+                        Pos2::new(cell.left() + 3.0, cell.top()),
+                        Pos2::new((cell.right() - 3.0).max(cell.left() + 4.0), cell.bottom()),
+                    );
+                    let hp = painter.with_clip_rect(text_clip);
+
                     if right_align {
                         let text_x = if is_sorted {
                             cell.right() - 16.0
                         } else {
                             cell.right() - 8.0
                         };
-                        painter.text(
+                        hp.text(
                             Pos2::new(text_x, cell.center().y),
                             Align2::RIGHT_CENTER,
                             label,
@@ -983,14 +1145,14 @@ impl TreeViewState {
                         );
                         if is_sorted {
                             draw_sort_caret(
-                                painter,
+                                &hp,
                                 Pos2::new(cell.right() - 8.0, cell.center().y),
                                 self.sort_dir == SortDir::Asc,
                                 palette.accent,
                             );
                         }
                     } else {
-                        painter.text(
+                        hp.text(
                             Pos2::new(cell.left() + 10.0, cell.center().y),
                             Align2::LEFT_CENTER,
                             label,
@@ -999,7 +1161,7 @@ impl TreeViewState {
                         );
                         if is_sorted {
                             draw_sort_caret(
-                                painter,
+                                &hp,
                                 Pos2::new(cell.left() + 52.0, cell.center().y),
                                 self.sort_dir == SortDir::Asc,
                                 palette.accent,
@@ -1007,18 +1169,7 @@ impl TreeViewState {
                         }
                     }
 
-                    // Subtle column divider
-                    if x > 0.0 {
-                        painter.line_segment(
-                            [
-                                Pos2::new(cell.left(), cell.top() + 5.0),
-                                Pos2::new(cell.left(), cell.bottom() - 5.0),
-                            ],
-                            Stroke::new(1.0_f32, palette.border_subtle),
-                        );
-                    }
-
-                    if resp.clicked() {
+                    if resp.clicked() && !any_divider_active {
                         let next_dir = if self.sort_col == col {
                             self.sort_dir.toggle()
                         } else if col == SortColumn::Name {
@@ -1026,12 +1177,34 @@ impl TreeViewState {
                         } else {
                             SortDir::Desc
                         };
-                        clicked_sort = Some((col, next_dir));
+                        outcome.sort_clicked = Some((col, next_dir));
+                    }
+                }
+
+                // Draw crisp column dividers on top of header hover fills so active 2px accent glows cleanly.
+                for (top_pt, active) in divider_states {
+                    let x = top_pt.x.round();
+                    if active {
+                        painter.line_segment(
+                            [
+                                Pos2::new(x, rect.top() + 3.0),
+                                Pos2::new(x, rect.bottom() - 3.0),
+                            ],
+                            Stroke::new(2.0_f32, palette.accent),
+                        );
+                    } else {
+                        painter.line_segment(
+                            [
+                                Pos2::new(x, rect.top() + 5.0),
+                                Pos2::new(x, rect.bottom() - 5.0),
+                            ],
+                            Stroke::new(1.0_f32, palette.border_subtle),
+                        );
                     }
                 }
             });
 
-        clicked_sort
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1074,7 +1247,7 @@ impl TreeViewState {
             painter.rect_filled(row_rect, CornerRadius::ZERO, palette.bg_row_alt);
         }
 
-        // Name column (with TreeSize signature inline proportional size bar!)
+        // Name column — 100% clean & calm background (zero background fill bar behind folder/file names)
         let name_cell = Rect::from_min_size(
             Pos2::new(row_rect.left() + cols.x_name, row_rect.top()),
             Vec2::new(cols.w_name, ROW_HEIGHT),
@@ -1082,23 +1255,6 @@ impl TreeViewState {
 
         let anim_pct = metrics.pct;
         let is_large = anim_pct >= 0.15 && row.depth > 0;
-        if anim_pct > 0.005 {
-            let bar_margin_x = 3.0;
-            let bar_max_w = (name_cell.width() - bar_margin_x * 2.0).max(0.0);
-            let bar_w = (bar_max_w * anim_pct.clamp(0.0, 1.0)).max(2.0);
-            let bar_rect = Rect::from_min_size(
-                Pos2::new(name_cell.left() + bar_margin_x, name_cell.top() + 2.0),
-                Vec2::new(bar_w, ROW_HEIGHT - 4.0),
-            );
-            let fill = if is_selected {
-                palette.bar_fill_selected
-            } else if is_large {
-                palette.bar_fill_large
-            } else {
-                palette.bar_fill
-            };
-            painter.rect_filled(bar_rect, CornerRadius::same(3), fill);
-        }
 
         let indent = 8.0 + (row.depth as f32 * INDENT_STEP).min(180.0);
 
@@ -1234,9 +1390,13 @@ impl TreeViewState {
 
         // Size
         if cols.w_size > 0.0 {
-            let x = row_rect.left() + cols.x_size + cols.w_size - 8.0;
-            painter.text(
-                Pos2::new(x, row_rect.center().y),
+            let cell = Rect::from_min_size(
+                Pos2::new(row_rect.left() + cols.x_size, row_rect.top()),
+                Vec2::new(cols.w_size, ROW_HEIGHT),
+            );
+            let cp = painter.with_clip_rect(cell);
+            cp.text(
+                Pos2::new(cell.right() - 8.0, cell.center().y),
                 Align2::RIGHT_CENTER,
                 format_bytes(size_val, size_unit),
                 tab_font.clone(),
@@ -1246,9 +1406,13 @@ impl TreeViewState {
 
         // Allocated
         if cols.w_alloc > 0.0 {
-            let x = row_rect.left() + cols.x_alloc + cols.w_alloc - 8.0;
-            painter.text(
-                Pos2::new(x, row_rect.center().y),
+            let cell = Rect::from_min_size(
+                Pos2::new(row_rect.left() + cols.x_alloc, row_rect.top()),
+                Vec2::new(cols.w_alloc, ROW_HEIGHT),
+            );
+            let cp = painter.with_clip_rect(cell);
+            cp.text(
+                Pos2::new(cell.right() - 8.0, cell.center().y),
                 Align2::RIGHT_CENTER,
                 format_bytes(alloc_val, size_unit),
                 tab_font.clone(),
@@ -1262,20 +1426,23 @@ impl TreeViewState {
                 Pos2::new(row_rect.left() + cols.x_pct, row_rect.top()),
                 Vec2::new(cols.w_pct, ROW_HEIGHT),
             );
-            let bar_w = (cols.w_pct - 46.0).clamp(16.0, 44.0);
-            let bar_rect = Rect::from_min_size(
-                Pos2::new(cell.left() + 6.0, cell.center().y - 3.0),
-                Vec2::new(bar_w, 6.0),
-            );
-            draw_progress_bar(
-                painter,
-                bar_rect,
-                anim_pct,
-                palette.bar_inline,
-                palette.bar_track,
-                3.0,
-            );
-            painter.text(
+            let cp = painter.with_clip_rect(cell);
+            let bar_w = (cols.w_pct - 50.0).clamp(12.0, 120.0);
+            if cols.w_pct >= 62.0 {
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(cell.left() + 6.0, cell.center().y - 3.0),
+                    Vec2::new(bar_w, 6.0),
+                );
+                draw_progress_bar(
+                    &cp,
+                    bar_rect,
+                    anim_pct,
+                    palette.bar_inline,
+                    palette.bar_track,
+                    3.0,
+                );
+            }
+            cp.text(
                 Pos2::new(cell.right() - 6.0, cell.center().y),
                 Align2::RIGHT_CENTER,
                 format_percent(anim_pct * 100.0),
@@ -1286,9 +1453,13 @@ impl TreeViewState {
 
         // Files
         if cols.w_files > 0.0 {
-            let x = row_rect.left() + cols.x_files + cols.w_files - 8.0;
-            painter.text(
-                Pos2::new(x, row_rect.center().y),
+            let cell = Rect::from_min_size(
+                Pos2::new(row_rect.left() + cols.x_files, row_rect.top()),
+                Vec2::new(cols.w_files, ROW_HEIGHT),
+            );
+            let cp = painter.with_clip_rect(cell);
+            cp.text(
+                Pos2::new(cell.right() - 8.0, cell.center().y),
                 Align2::RIGHT_CENTER,
                 format_count(files_val),
                 tab_font.clone(),
@@ -1298,13 +1469,17 @@ impl TreeViewState {
 
         // Folders
         if cols.w_folders > 0.0 {
-            let x = row_rect.left() + cols.x_folders + cols.w_folders - 8.0;
+            let cell = Rect::from_min_size(
+                Pos2::new(row_rect.left() + cols.x_folders, row_rect.top()),
+                Vec2::new(cols.w_folders, ROW_HEIGHT),
+            );
+            let cp = painter.with_clip_rect(cell);
             let text = match row.kind {
                 FlatRowKind::Node(id) if tree.nodes[id].is_dir => format_count(folders_val),
                 _ => "-".to_string(),
             };
-            painter.text(
-                Pos2::new(x, row_rect.center().y),
+            cp.text(
+                Pos2::new(cell.right() - 8.0, cell.center().y),
                 Align2::RIGHT_CENTER,
                 text,
                 tab_font.clone(),
@@ -1314,9 +1489,13 @@ impl TreeViewState {
 
         // Last Modified
         if cols.w_mod > 0.0 {
-            let x = row_rect.left() + cols.x_mod + cols.w_mod - 8.0;
-            painter.text(
-                Pos2::new(x, row_rect.center().y),
+            let cell = Rect::from_min_size(
+                Pos2::new(row_rect.left() + cols.x_mod, row_rect.top()),
+                Vec2::new(cols.w_mod, ROW_HEIGHT),
+            );
+            let cp = painter.with_clip_rect(cell);
+            cp.text(
+                Pos2::new(cell.right() - 8.0, cell.center().y),
                 Align2::RIGHT_CENTER,
                 format_timestamp(mod_val),
                 tab_font,
@@ -1513,47 +1692,129 @@ fn compute_row_fraction(tree: &ScanTree, id: NodeId, mode: DisplayMode) -> f32 {
     }
 }
 
-struct ColumnLayout {
-    total_width: f32,
-    x_name: f32,
-    w_name: f32,
-    x_size: f32,
-    w_size: f32,
-    x_alloc: f32,
-    w_alloc: f32,
-    x_pct: f32,
-    w_pct: f32,
-    x_files: f32,
-    w_files: f32,
-    x_folders: f32,
-    w_folders: f32,
-    x_mod: f32,
-    w_mod: f32,
+#[derive(Debug, Default)]
+struct HeaderOutcome {
+    sort_clicked: Option<(SortColumn, SortDir)>,
+    widths_changed: bool,
+    drag_stopped: bool,
+    reset: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnLayout {
+    pub total_width: f32,
+    pub x_name: f32,
+    pub w_name: f32,
+    pub x_size: f32,
+    pub w_size: f32,
+    pub x_alloc: f32,
+    pub w_alloc: f32,
+    pub x_pct: f32,
+    pub w_pct: f32,
+    pub x_files: f32,
+    pub w_files: f32,
+    pub x_folders: f32,
+    pub w_folders: f32,
+    pub x_mod: f32,
+    pub w_mod: f32,
 }
 
 impl ColumnLayout {
-    fn compute(total_width: f32, visible: VisibleColumns) -> Self {
-        let total_width = total_width.max(320.0);
-        let min_name_w = 140.0;
-        let mut budget = (total_width - min_name_w).max(0.0);
+    pub fn width_of(&self, col: SortColumn) -> f32 {
+        match col {
+            SortColumn::Name => self.w_name,
+            SortColumn::Size => self.w_size,
+            SortColumn::Allocated => self.w_alloc,
+            SortColumn::Percent => self.w_pct,
+            SortColumn::Files => self.w_files,
+            SortColumn::Folders => self.w_folders,
+            SortColumn::Modified => self.w_mod,
+        }
+    }
 
-        let mut take = |enabled: bool, desired: f32| -> f32 {
-            if enabled && budget >= desired {
-                budget -= desired;
-                desired
+    pub fn compute(total_width: f32, visible: VisibleColumns, widths: ColumnWidths) -> Self {
+        let total_width = total_width.max(320.0);
+        let min_name_w = MIN_NAME_WIDTH.min(total_width * 0.45);
+        let avail_right = (total_width - min_name_w).max(0.0);
+        let w = widths.sanitized();
+
+        let d_size = if visible.size { w.size } else { 0.0 };
+        let d_alloc = if visible.allocated { w.allocated } else { 0.0 };
+        let d_pct = if visible.percent { w.percent } else { 0.0 };
+        let d_files = if visible.files { w.files } else { 0.0 };
+        let d_folders = if visible.folders { w.folders } else { 0.0 };
+        let d_mod = if visible.modified { w.modified } else { 0.0 };
+
+        let desired_sum = d_size + d_alloc + d_pct + d_files + d_folders + d_mod;
+
+        let (w_size, w_alloc, w_pct, w_files, w_folders, w_mod) = if desired_sum <= avail_right {
+            (d_size, d_alloc, d_pct, d_files, d_folders, d_mod)
+        } else {
+            let m_size = if visible.size {
+                ColumnWidths::bounds(SortColumn::Size).0
             } else {
                 0.0
+            };
+            let m_alloc = if visible.allocated {
+                ColumnWidths::bounds(SortColumn::Allocated).0
+            } else {
+                0.0
+            };
+            let m_pct = if visible.percent {
+                ColumnWidths::bounds(SortColumn::Percent).0
+            } else {
+                0.0
+            };
+            let m_files = if visible.files {
+                ColumnWidths::bounds(SortColumn::Files).0
+            } else {
+                0.0
+            };
+            let m_folders = if visible.folders {
+                ColumnWidths::bounds(SortColumn::Folders).0
+            } else {
+                0.0
+            };
+            let m_mod = if visible.modified {
+                ColumnWidths::bounds(SortColumn::Modified).0
+            } else {
+                0.0
+            };
+            let min_sum = m_size + m_alloc + m_pct + m_files + m_folders + m_mod;
+
+            if min_sum <= avail_right {
+                // Smoothly scale down between user widths and column minimums so all enabled columns stay visible.
+                let span = (desired_sum - min_sum).max(1e-3);
+                let t = ((avail_right - min_sum) / span).clamp(0.0, 1.0);
+                let lerp = |m: f32, d: f32| if d > 0.0 { m + (d - m) * t } else { 0.0 };
+                (
+                    lerp(m_size, d_size),
+                    lerp(m_alloc, d_alloc),
+                    lerp(m_pct, d_pct),
+                    lerp(m_files, d_files),
+                    lerp(m_folders, d_folders),
+                    lerp(m_mod, d_mod),
+                )
+            } else {
+                // Ultra-narrow pane fallback: allocate minimums in priority order while protecting Name readability.
+                let mut budget = avail_right;
+                let mut take = |enabled: bool, min_w: f32| -> f32 {
+                    if enabled && budget >= min_w {
+                        budget -= min_w;
+                        min_w
+                    } else {
+                        0.0
+                    }
+                };
+                let w_alloc = take(visible.allocated, m_alloc);
+                let w_size = take(visible.size, m_size);
+                let w_pct = take(visible.percent, m_pct);
+                let w_files = take(visible.files, m_files);
+                let w_folders = take(visible.folders, m_folders);
+                let w_mod = take(visible.modified, m_mod);
+                (w_size, w_alloc, w_pct, w_files, w_folders, w_mod)
             }
         };
-
-        // Allocate enabled columns in priority order so user toggles react immediately
-        // while still protecting Name readability on very narrow splits.
-        let w_alloc = take(visible.allocated, 84.0);
-        let w_size = take(visible.size, 80.0);
-        let w_pct = take(visible.percent, 88.0);
-        let w_files = take(visible.files, 64.0);
-        let w_folders = take(visible.folders, 62.0);
-        let w_mod = take(visible.modified, 136.0);
 
         let right_sum = w_size + w_alloc + w_pct + w_files + w_folders + w_mod;
         let w_name = (total_width - right_sum).max(min_name_w);
@@ -1583,6 +1844,68 @@ impl ColumnLayout {
             x_mod,
             w_mod,
         }
+    }
+}
+
+/// Applies a horizontal drag delta `dx` to the divider between adjacent visible columns
+/// `left_col | right_col`. Tracks the cursor 1:1 while respecting every column's `[min, max]`
+/// bounds and preserving at least `MIN_NAME_WIDTH` for the Name column.
+pub fn apply_column_divider_drag(
+    widths: &mut ColumnWidths,
+    layout: &ColumnLayout,
+    left_col: SortColumn,
+    right_col: SortColumn,
+    dx: f32,
+) -> bool {
+    if !dx.is_finite() || dx.abs() < 0.01 || right_col == SortColumn::Name {
+        return false;
+    }
+
+    let min_name_w = MIN_NAME_WIDTH.min(layout.total_width * 0.45);
+    let name_slack = (layout.w_name - min_name_w).max(0.0);
+
+    if left_col == SortColumn::Name {
+        let cur_r = layout.width_of(right_col);
+        let (min_r, max_r) = ColumnWidths::bounds(right_col);
+        let max_grow_r = (max_r - cur_r).max(0.0).min(name_slack);
+        let max_shrink_r = (cur_r - min_r).max(0.0);
+        let applied_dx = dx.clamp(-max_grow_r, max_shrink_r);
+        if applied_dx.abs() < 0.01 {
+            return false;
+        }
+        widths.set(right_col, cur_r - applied_dx);
+        return true;
+    }
+
+    let cur_l = layout.width_of(left_col);
+    let cur_r = layout.width_of(right_col);
+    let (min_l, max_l) = ColumnWidths::bounds(left_col);
+    let (min_r, max_r) = ColumnWidths::bounds(right_col);
+
+    if dx > 0.0 {
+        // Dragging right: widen `left_col` and shrink `right_col` 1:1.
+        let max_transfer = (max_l - cur_l).max(0.0).min((cur_r - min_r).max(0.0));
+        let step = dx.min(max_transfer);
+        if step < 0.01 {
+            return false;
+        }
+        widths.set(left_col, cur_l + step);
+        widths.set(right_col, cur_r - step);
+        true
+    } else {
+        // Dragging left: shrink `left_col` and widen `right_col` 1:1; if `left_col` reaches its
+        // minimum, smoothly borrow remaining space from `Name` so the divider keeps tracking 1:1.
+        let want = (-dx).min((max_r - cur_r).max(0.0));
+        let from_left = want.min((cur_l - min_l).max(0.0));
+        let rem = (want - from_left).max(0.0);
+        let from_name = rem.min(name_slack);
+        let total_grow_r = from_left + from_name;
+        if total_grow_r < 0.01 {
+            return false;
+        }
+        widths.set(left_col, cur_l - from_left);
+        widths.set(right_col, cur_r + total_grow_r);
+        true
     }
 }
 
@@ -1736,7 +2059,7 @@ mod tests {
 
     #[test]
     fn column_layout_respects_visible_column_toggles() {
-        let all = ColumnLayout::compute(900.0, VisibleColumns::default());
+        let all = ColumnLayout::compute(900.0, VisibleColumns::default(), ColumnWidths::default());
         assert!(all.w_size > 0.0);
         assert!(all.w_alloc > 0.0);
         assert!(all.w_pct > 0.0);
@@ -1754,6 +2077,7 @@ mod tests {
                 folders: false,
                 modified: false,
             },
+            ColumnWidths::default(),
         );
         assert_eq!(minimal.w_size, 0.0);
         assert!(minimal.w_alloc > 0.0);
@@ -1762,6 +2086,99 @@ mod tests {
         assert_eq!(minimal.w_folders, 0.0);
         assert_eq!(minimal.w_mod, 0.0);
         assert!(minimal.w_name > all.w_name);
+    }
+
+    #[test]
+    fn column_widths_defaults_clamp_and_partial_serde() {
+        let def = ColumnWidths::default();
+        assert_eq!(def.sanitized(), def);
+
+        // Extreme / NaN values are cleanly sanitized into valid per-column bounds
+        let bad = ColumnWidths {
+            size: 10.0,
+            allocated: 9999.0,
+            percent: f32::NAN,
+            files: -50.0,
+            folders: f32::INFINITY,
+            modified: 500.0,
+        };
+        let clean = bad.sanitized();
+        assert_eq!(clean.size, ColumnWidths::bounds(SortColumn::Size).0);
+        assert_eq!(
+            clean.allocated,
+            ColumnWidths::bounds(SortColumn::Allocated).1
+        );
+        assert_eq!(clean.percent, def.percent);
+        assert_eq!(clean.files, ColumnWidths::bounds(SortColumn::Files).0);
+        assert_eq!(clean.folders, def.folders);
+        assert_eq!(clean.modified, ColumnWidths::bounds(SortColumn::Modified).1);
+
+        // Partial JSON fills missing columns with defaults
+        let partial: ColumnWidths =
+            serde_json::from_str(r#"{"size":110.0,"modified":175.0}"#).expect("partial json");
+        assert_eq!(partial.size, 110.0);
+        assert_eq!(partial.modified, 175.0);
+        assert_eq!(partial.allocated, def.allocated);
+        assert_eq!(partial.percent, def.percent);
+    }
+
+    #[test]
+    fn column_divider_drag_tracks_cursor_and_respects_bounds() {
+        let vis = VisibleColumns::default();
+        let mut widths = ColumnWidths::default();
+        let layout = ColumnLayout::compute(960.0, vis, widths);
+
+        // 1) Drag Name | Size divider LEFT by 20px -> Size widens by 20px, Name shrinks by 20px
+        let prev_size = widths.size;
+        assert!(apply_column_divider_drag(
+            &mut widths,
+            &layout,
+            SortColumn::Name,
+            SortColumn::Size,
+            -20.0
+        ));
+        assert!((widths.size - (prev_size + 20.0)).abs() < 1e-3);
+        let after_1 = ColumnLayout::compute(960.0, vis, widths);
+        assert!((after_1.w_name - (layout.w_name - 20.0)).abs() < 1e-3);
+
+        // 2) Drag Size | Allocated divider RIGHT by 15px -> Size +15, Allocated -15, Name unchanged!
+        let prev_size_2 = after_1.w_size;
+        let prev_alloc_2 = after_1.w_alloc;
+        assert!(apply_column_divider_drag(
+            &mut widths,
+            &after_1,
+            SortColumn::Size,
+            SortColumn::Allocated,
+            15.0
+        ));
+        assert!((widths.size - (prev_size_2 + 15.0)).abs() < 1e-3);
+        assert!((widths.allocated - (prev_alloc_2 - 15.0)).abs() < 1e-3);
+        let after_2 = ColumnLayout::compute(960.0, vis, widths);
+        assert!((after_2.w_name - after_1.w_name).abs() < 1e-3);
+
+        // 3) Drag Folders | Last Modified LEFT far enough to hit Folders min and borrow from Name
+        let prev_mod = after_2.w_mod;
+        assert!(apply_column_divider_drag(
+            &mut widths,
+            &after_2,
+            SortColumn::Folders,
+            SortColumn::Modified,
+            -40.0
+        ));
+        assert_eq!(widths.folders, ColumnWidths::bounds(SortColumn::Folders).0);
+        assert!((widths.modified - (prev_mod + 40.0)).abs() < 1e-3);
+
+        // 4) Never shrinks Name below MIN_NAME_WIDTH
+        let narrow_layout = ColumnLayout::compute(700.0, vis, widths);
+        let _ = apply_column_divider_drag(
+            &mut widths,
+            &narrow_layout,
+            SortColumn::Name,
+            SortColumn::Size,
+            -500.0,
+        );
+        let final_layout = ColumnLayout::compute(700.0, vis, widths);
+        assert!(final_layout.w_name >= MIN_NAME_WIDTH - 1e-3);
     }
 
     #[test]

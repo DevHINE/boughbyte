@@ -159,9 +159,9 @@ impl UpdateBannerState {
                                 RichText::new("Update & Restart")
                                     .strong()
                                     .size(12.0)
-                                    .color(palette.accent_text),
+                                    .color(palette.accent_btn_fg),
                             )
-                            .fill(palette.accent)
+                            .fill(palette.accent_btn_bg)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(5));
 

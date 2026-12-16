@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 pub use analytics::compute_analytics;
 pub use context_menu::{
     BoughByteMenuAction, NativeMenuResult, is_explorer_context_menu_registered,
-    register_explorer_context_menu, show_native_context_menu, sync_explorer_context_menu,
-    unregister_explorer_context_menu,
+    register_explorer_context_menu, set_native_menu_dark_mode, show_native_context_menu,
+    sync_explorer_context_menu, unregister_explorer_context_menu,
 };
 pub use export::{export_csv, export_json};
 pub use shell::{
@@ -55,8 +55,8 @@ pub fn resolve_scan_root(root: &Path) -> Result<PathBuf, String> {
 /// when elevated on a local NTFS volume, and seamlessly falling back to parallel Win32 enumeration.
 ///
 /// - Intermediate snapshots delivered to `on_snapshot` have `stats.is_partial == true`, computed
-///   aggregates, sorted children, and live analytics.
-/// - The final returned `ScanTree` has `stats.is_partial == false`.
+///   aggregates, sorted children, and empty analytics (analytics are computed once at completion).
+/// - The final returned `ScanTree` has `stats.is_partial == false` and full analytics.
 /// - If `root` points to a single file, its parent directory is scanned gracefully.
 pub fn scan_path_streaming<F>(
     root: &Path,
@@ -131,8 +131,10 @@ pub fn scan_path(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, S
     finalize_tree(tree_res?, &progress)
 }
 
-const ALL_DISKS_FIRST_MERGE_MS: u64 = 50;
-const ALL_DISKS_MIN_MERGE_INTERVAL_MS: u64 = 80;
+const ALL_DISKS_FIRST_MERGE_MS: u64 = 60;
+const ALL_DISKS_MIN_MERGE_INTERVAL_MS: u64 = 60;
+const ALL_DISKS_MEDIUM_MERGE_INTERVAL_MS: u64 = 120;
+const ALL_DISKS_LARGE_MERGE_INTERVAL_MS: u64 = 180;
 const ALL_DISKS_MAX_MERGE_INTERVAL_MS: u64 = 220;
 const ALL_DISKS_MONITOR_TICK_MS: u64 = 16;
 
@@ -142,7 +144,8 @@ const ALL_DISKS_MONITOR_TICK_MS: u64 = 16;
 /// - Each drive `i` becomes a direct child mounted in `virtual_mount_paths` at `(drive_node_id, drive.path)`,
 ///   with all its descendants re-indexed into the unified arena in O(N).
 /// - Drives whose slot is `None` appear as empty placeholder drive nodes so every disk is visible immediately.
-/// - Recomputes combined aggregates, sorts children by `Allocated` descending, and computes unified analytics.
+/// - Recomputes combined aggregates and sorts children by `Allocated` descending; computes unified
+///   analytics once on the final merge (`is_partial == false`) and skips them on intermediate partial snapshots.
 pub fn merge_drive_trees(
     drives: &[DriveInfo],
     drive_trees: &[Option<ScanTree>],
@@ -322,7 +325,9 @@ fn merge_drive_tree_refs(
 
     merged.recompute_aggregates();
     merged.sort_children(SortColumn::Allocated, SortDir::Desc);
-    merged.analytics = analytics::compute_analytics(&merged);
+    if !is_partial {
+        merged.analytics = analytics::compute_analytics(&merged);
+    }
     merged
 }
 
@@ -333,7 +338,7 @@ fn merge_drive_tree_refs(
 ///   are continuously aggregated across all drives into the master `progress`.
 /// - Cancellation on the master `progress` propagates immediately to every drive worker.
 /// - Unified `This PC (All Disks)` snapshots (`is_partial == true`) are merged and delivered to
-///   `on_snapshot` on an adaptive 150ms–400ms cadence, followed by a final exact merge (`is_partial == false`).
+///   `on_snapshot` on an adaptive 60ms–220ms cadence, followed by a final exact merge (`is_partial == false`).
 pub fn scan_all_disks_streaming<F>(
     drives: &[DriveInfo],
     progress: Arc<ScanProgress>,
@@ -476,8 +481,8 @@ where
 
         // Coordinator/merger loop on the scoped caller thread:
         // - propagates cancellation immediately
-        // - aggregates per-drive progress counters continuously into master `progress`
-        // - merges & emits unified live snapshots on an adaptive cadence (~150ms-400ms)
+        // - aggregates per-drive progress counters continuously at 16ms (~60fps) into master `progress`
+        // - merges & emits unified live snapshots on an adaptive cadence (60ms-220ms)
         let mut last_merged_version = 0u64;
         let mut next_merge_at = started + Duration::from_millis(first_merge_ms);
 
@@ -500,6 +505,7 @@ where
                         started.elapsed().as_millis() as u64,
                         true,
                     );
+                    let node_count = merged.nodes.len();
                     on_snapshot(merged);
                     last_merged_version = cur_ver;
 
@@ -507,9 +513,16 @@ where
                     let next_delay = if min_interval_ms == 0 && max_interval_ms == 0 {
                         0
                     } else {
+                        let adaptive_min = if node_count >= 250_000 {
+                            ALL_DISKS_LARGE_MERGE_INTERVAL_MS.max(min_interval_ms)
+                        } else if node_count >= 50_000 {
+                            ALL_DISKS_MEDIUM_MERGE_INTERVAL_MS.max(min_interval_ms)
+                        } else {
+                            min_interval_ms
+                        };
                         build_ms
-                            .saturating_mul(3)
-                            .clamp(min_interval_ms, max_interval_ms.max(min_interval_ms))
+                            .saturating_mul(2)
+                            .clamp(adaptive_min, max_interval_ms.max(adaptive_min))
                     };
                     next_merge_at = Instant::now() + Duration::from_millis(next_delay);
                 }
@@ -680,8 +693,9 @@ mod tests {
         }
         fs::write(root.join("top.txt"), b"root file").unwrap();
 
+        type SnapshotSample = (u64, u64, bool, bool);
         let progress = ScanProgress::new();
-        let snapshots: Arc<Mutex<Vec<(u64, u64, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let snapshots: Arc<Mutex<Vec<SnapshotSample>>> = Arc::new(Mutex::new(Vec::new()));
         let snapshots_cb = Arc::clone(&snapshots);
 
         let raw_tree = win32::scan_parallel_win32_streaming_with_intervals(
@@ -694,6 +708,7 @@ mod tests {
                     snap.root_node().file_count,
                     snap.root_node().size,
                     snap.stats.is_partial,
+                    snap.analytics.extensions.is_empty() && snap.analytics.top_files.is_empty(),
                 ));
             },
         )
@@ -706,8 +721,10 @@ mod tests {
             "expected at least one intermediate snapshot"
         );
         assert!(
-            recorded.iter().all(|&(_, _, is_partial)| is_partial),
-            "all intermediate snapshots must have is_partial == true"
+            recorded
+                .iter()
+                .all(|&(_, _, is_partial, skipped_analytics)| is_partial && skipped_analytics),
+            "all intermediate snapshots must have is_partial == true and skip analytics"
         );
         // Counts should be non-decreasing across snapshots
         for pair in recorded.windows(2) {
@@ -719,12 +736,14 @@ mod tests {
             );
         }
 
-        // Final tree is complete with exact counts
+        // Final tree is complete with exact counts and full analytics
         assert!(!final_tree.stats.is_partial);
         assert!(progress.snapshot().done);
         assert_eq!(final_tree.root_node().file_count, 9);
         assert_eq!(final_tree.root_node().folder_count, 16);
         assert_eq!(final_tree.root_node().size, 8 * 4096 + 9);
+        assert!(!final_tree.analytics.extensions.is_empty());
+        assert_eq!(final_tree.analytics.top_files.len(), 9);
     }
 
     #[test]
@@ -812,6 +831,16 @@ mod tests {
         let expected_files = tree_c.root_node().file_count + tree_d.root_node().file_count;
         let expected_folders =
             2 + tree_c.root_node().folder_count + tree_d.root_node().folder_count;
+
+        let partial_merged = merge_drive_trees(
+            &drives,
+            &[Some(tree_c.clone()), Some(tree_d.clone())],
+            50,
+            true,
+        );
+        assert!(partial_merged.stats.is_partial);
+        assert!(partial_merged.analytics.extensions.is_empty());
+        assert!(partial_merged.analytics.top_files.is_empty());
 
         let merged = merge_drive_trees(&drives, &[Some(tree_c), Some(tree_d)], 123, false);
 

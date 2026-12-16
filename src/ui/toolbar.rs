@@ -31,6 +31,10 @@ pub enum ToolbarAction {
     SetShowRightPanel(bool),
     SelectRightTab(RightTab),
     SetVisibleColumns(VisibleColumns),
+    ResetColumnWidths,
+    SetUiZoom(f32),
+    SetEnableScanCache(bool),
+    ClearScanCache,
     SetTheme(ThemeMode),
     SetExplorerContextMenu(bool),
     SetAlwaysRunAsAdmin(bool),
@@ -55,6 +59,9 @@ pub struct ToolbarState<'a> {
     pub show_right_panel: bool,
     pub right_tab: RightTab,
     pub visible_columns: VisibleColumns,
+    pub ui_zoom: f32,
+    pub enable_scan_cache: bool,
+    pub cache_bytes: u64,
     pub explorer_context_menu: bool,
     pub always_run_as_admin: bool,
     pub has_tree: bool,
@@ -226,17 +233,21 @@ pub fn show_toolbar(
                             .strong()
                             .size(12.0)
                             .color(if enabled {
-                                palette.accent_text
+                                palette.accent_btn_fg
                             } else {
                                 palette.text_muted
                             }),
                     )
                     .fill(if enabled {
-                        palette.accent
+                        palette.accent_btn_bg
                     } else {
                         palette.bg_elevated
                     })
-                    .stroke(Stroke::NONE)
+                    .stroke(if enabled {
+                        Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.35))
+                    } else {
+                        Stroke::new(1.0_f32, palette.border_subtle)
+                    })
                     .corner_radius(CornerRadius::same(6))
                     .min_size(Vec2::new(66.0, 26.0));
                     if ui
@@ -598,6 +609,23 @@ fn show_view_menu(
             if cols_changed {
                 action = Some(ToolbarAction::SetVisibleColumns(cols));
             }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Reset Column Widths")
+                            .size(11.8)
+                            .color(palette.text_secondary),
+                    )
+                    .fill(palette.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(CornerRadius::same(5)),
+                )
+                .on_hover_text("Restore all tree column widths to default (or double-click any header divider)")
+                .clicked()
+            {
+                action = Some(ToolbarAction::ResetColumnWidths);
+                ui.close_menu();
+            }
 
             ui.add_space(2.0);
             ui.separator();
@@ -646,6 +674,72 @@ fn show_view_menu(
 
             ui.horizontal(|ui| {
                 ui.label(
+                    RichText::new("Zoom:")
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                );
+                ui.add_space(4.0);
+                let minus_btn = egui::Button::new(
+                    RichText::new("-")
+                        .strong()
+                        .size(12.0)
+                        .color(palette.text_primary),
+                )
+                .fill(palette.bg_panel)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(24.0, 21.0));
+                if ui
+                    .add_enabled(state.ui_zoom > 0.75 + 0.005, minus_btn)
+                    .on_hover_text("Zoom Out (Ctrl+-)")
+                    .clicked()
+                {
+                    action = Some(ToolbarAction::SetUiZoom(state.ui_zoom - 0.10));
+                }
+
+                let pct_btn = egui::Button::new(
+                    RichText::new(format!("{:.0}%", state.ui_zoom * 100.0))
+                        .monospace()
+                        .size(11.8)
+                        .color(if (state.ui_zoom - 1.0).abs() < 0.005 {
+                            palette.text_primary
+                        } else {
+                            palette.accent
+                        }),
+                )
+                .fill(palette.bg_panel)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(48.0, 21.0));
+                if ui
+                    .add(pct_btn)
+                    .on_hover_text("Reset Zoom to 100% (Ctrl+0)")
+                    .clicked()
+                {
+                    action = Some(ToolbarAction::SetUiZoom(1.0));
+                }
+
+                let plus_btn = egui::Button::new(
+                    RichText::new("+")
+                        .strong()
+                        .size(12.0)
+                        .color(palette.text_primary),
+                )
+                .fill(palette.bg_panel)
+                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(24.0, 21.0));
+                if ui
+                    .add_enabled(state.ui_zoom < 1.75 - 0.005, plus_btn)
+                    .on_hover_text("Zoom In (Ctrl++)")
+                    .clicked()
+                {
+                    action = Some(ToolbarAction::SetUiZoom(state.ui_zoom + 0.10));
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(
                     RichText::new("Theme:")
                         .size(12.0)
                         .color(palette.text_secondary),
@@ -658,6 +752,46 @@ fn show_view_menu(
                     action = Some(ToolbarAction::SetTheme(ThemeMode::Light));
                 }
             });
+
+            ui.add_space(2.0);
+            ui.separator();
+
+            // ── Scan Cache (USN Delta) ──
+            menu_section_header(ui, "Scan Cache", palette);
+
+            let mut cache_enabled = state.enable_scan_cache;
+            if ui
+                .checkbox(&mut cache_enabled, "Instant Scan Cache (USN Delta)")
+                .on_hover_text(
+                    "Open drives instantly from local binary cache and sync changes via NTFS USN Journal",
+                )
+                .changed()
+            {
+                action = Some(ToolbarAction::SetEnableScanCache(cache_enabled));
+            }
+
+            let cache_lbl = format!(
+                "Clear Scan Cache ({})",
+                format_bytes(state.cache_bytes, SizeUnit::Auto)
+            );
+            let clear_cache_btn = egui::Button::new(
+                RichText::new(cache_lbl).size(11.8).color(if state.cache_bytes > 0 {
+                    palette.text_secondary
+                } else {
+                    palette.text_muted
+                }),
+            )
+            .fill(palette.bg_panel)
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(5));
+            if ui
+                .add_enabled(state.cache_bytes > 0, clear_cache_btn)
+                .on_hover_text("Delete all cached binary scan snapshots from local AppData")
+                .clicked()
+            {
+                action = Some(ToolbarAction::ClearScanCache);
+                ui.close_menu();
+            }
 
             ui.add_space(2.0);
             ui.separator();
@@ -890,7 +1024,7 @@ fn mode_pill_btn(ui: &mut Ui, label: &str, active: bool, palette: &Palette) -> b
         Color32::TRANSPARENT
     })
     .stroke(if active {
-        Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.65))
+        Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.48))
     } else {
         Stroke::NONE
     })

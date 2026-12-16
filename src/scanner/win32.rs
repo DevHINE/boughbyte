@@ -1,10 +1,9 @@
 use crate::model::{
     FILE_ATTR_COMPRESSED, FILE_ATTR_DIRECTORY, FILE_ATTR_OFFLINE, FILE_ATTR_RECALL_ON_DATA_ACCESS,
     FILE_ATTR_RECALL_ON_OPEN, FILE_ATTR_REPARSE_POINT, FILE_ATTR_SPARSE, FsNode, NodeId,
-    ScanEngineKind, ScanProgress, ScanStats, ScanTree, SortColumn, SortDir, filetime_to_unix_secs,
-    round_up_to_cluster,
+    ScanAnalytics, ScanEngineKind, ScanProgress, ScanStats, ScanTree, SortColumn, SortDir,
+    filetime_to_unix_secs, round_up_to_cluster,
 };
-use crate::scanner::analytics::compute_analytics;
 use crate::scanner::shell::query_volume_info;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -12,11 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const DEFAULT_FIRST_SNAPSHOT_MS: u64 = 40;
-const DEFAULT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 70;
+const DEFAULT_FIRST_SNAPSHOT_MS: u64 = 60;
+const DEFAULT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 60;
+const MEDIUM_TREE_SNAPSHOT_INTERVAL_MS: u64 = 120;
+const LARGE_TREE_SNAPSHOT_INTERVAL_MS: u64 = 180;
 const MAX_SNAPSHOT_INTERVAL_MS: u64 = 220;
-const PATH_UPDATE_INTERVAL_MS: u64 = 50;
-const PROGRESS_FLUSH_BATCH_SIZE: u64 = 64;
+const PATH_UPDATE_INTERVAL_MS: u64 = 40;
+const PROGRESS_FLUSH_BATCH_SIZE: u64 = 32;
 
 /// Scans `root` using parallel multi-threaded directory enumeration without intermediate snapshots.
 pub fn scan_parallel_win32(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
@@ -35,7 +36,7 @@ pub fn scan_parallel_win32(root: &Path, progress: Arc<ScanProgress>) -> Result<S
 /// per-directory batched arena insertion, and throttled live `ScanTree` snapshots).
 ///
 /// Intermediate snapshots passed to `on_snapshot` have `stats.is_partial == true`, stable `NodeId`s,
-/// computed aggregates, sorted children, and live analytics.
+/// computed aggregates, sorted children, and empty analytics (analytics are computed once at completion).
 pub fn scan_parallel_win32_streaming<F>(
     root: &Path,
     progress: Arc<ScanProgress>,
@@ -160,13 +161,13 @@ impl<'a> StreamContext<'a> {
             root: 0,
             root_path: self.root_path.clone(),
             stats,
-            analytics: Default::default(),
+            analytics: ScanAnalytics::default(),
             is_virtual_root: false,
             virtual_mount_paths: Vec::new(),
         };
+        let node_count = tree.nodes.len();
         tree.recompute_aggregates();
         tree.sort_children(SortColumn::Allocated, SortDir::Desc);
-        tree.analytics = compute_analytics(&tree);
 
         (self.on_snapshot)(tree);
 
@@ -174,9 +175,16 @@ impl<'a> StreamContext<'a> {
         let next_delay = if self.min_interval_ms == 0 {
             0
         } else {
+            let adaptive_min = if node_count >= 250_000 {
+                LARGE_TREE_SNAPSHOT_INTERVAL_MS.max(self.min_interval_ms)
+            } else if node_count >= 50_000 {
+                MEDIUM_TREE_SNAPSHOT_INTERVAL_MS.max(self.min_interval_ms)
+            } else {
+                self.min_interval_ms
+            };
             build_ms
                 .saturating_mul(2)
-                .clamp(self.min_interval_ms, MAX_SNAPSHOT_INTERVAL_MS)
+                .clamp(adaptive_min, MAX_SNAPSHOT_INTERVAL_MS)
         };
         self.next_snapshot_ms.store(
             self.started
@@ -205,6 +213,9 @@ fn scan_parallel_win32_impl(
         return Err(format!("Path is not a directory: {}", root.display()));
     }
 
+    #[cfg(windows)]
+    try_enable_backup_privilege();
+
     let (fs_name, cluster_size, drive_total_bytes, drive_free_bytes) = query_volume_info(root);
 
     let init_stats = ScanStats {
@@ -220,7 +231,7 @@ fn scan_parallel_win32_impl(
     };
     let initial_tree = ScanTree::new(root.to_path_buf(), init_stats);
     let mut initial_nodes = initial_tree.nodes;
-    initial_nodes.reserve(4096);
+    initial_nodes.reserve(16_384);
 
     let ctx = StreamContext {
         arena: Mutex::new(initial_nodes),
@@ -239,16 +250,46 @@ fn scan_parallel_win32_impl(
         on_snapshot,
     };
 
-    #[cfg(windows)]
-    {
-        let root_wide = to_long_wide_base(root);
-        scan_dir_live_win32(0, &root_wide, &ctx, true)?;
-    }
+    // Build a dedicated high-concurrency pool (3x logical CPUs, clamped 16..=64) to keep the
+    // NVMe / Windows filesystem I/O queue saturated during traversal, then drop it immediately
+    // on scan completion so worker threads are reclaimed and idle CPU returns to 0%.
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+    let num_threads = logical_cpus.saturating_mul(3).clamp(16, 64);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .thread_name(|i| format!("bb-win32-{i}"))
+        .build()
+        .or_else(|_| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(logical_cpus.max(2))
+                .thread_name(|i| format!("bb-win32-{i}"))
+                .build()
+        });
 
-    #[cfg(not(windows))]
-    {
-        scan_dir_live_portable(0, root, &ctx, true)?;
-    }
+    let run_scan = || -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let root_wide = to_long_wide_base(root);
+            scan_dir_live_win32(0, &root_wide, &ctx, true)
+        }
+
+        #[cfg(not(windows))]
+        {
+            scan_dir_live_portable(0, root, &ctx, true)
+        }
+    };
+
+    let scan_res = match pool {
+        Ok(pool) => {
+            let res = pool.install(run_scan);
+            drop(pool);
+            res
+        }
+        Err(_) => run_scan(),
+    };
+    scan_res?;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let error_count = progress.errors_count.load(Ordering::Relaxed);
@@ -372,7 +413,7 @@ fn scan_dir_live_win32(
 
         if !is_dot && name_len > 0 {
             let name_wide = &find_data.cFileName[..name_len];
-            let name = String::from_utf16_lossy(name_wide);
+            let name = utf16_to_string_fast(name_wide);
             let attrs = find_data.dwFileAttributes;
             let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0;
             let is_reparse = (attrs & FILE_ATTR_REPARSE_POINT) != 0;
@@ -508,33 +549,32 @@ fn scan_dir_live_win32(
             .fetch_add(local_bytes, Ordering::Relaxed);
     }
 
-    // Acquire arena lock ONCE for the entire directory batch.
-    let mut recurse_targets: Vec<(NodeId, Vec<u16>)> = Vec::with_capacity(subdir_paths.len());
-    if !batch_nodes.is_empty() {
-        let mut nodes = ctx
-            .arena
-            .lock()
-            .map_err(|_| "Scanner arena mutex poisoned".to_string())?;
-        let base_id = nodes.len();
-        let count = batch_nodes.len();
-        nodes.reserve(count);
-
-        for (offset, mut node) in batch_nodes.into_iter().enumerate() {
-            node.id = base_id + offset;
-            node.parent = Some(parent_id);
-            nodes.push(node);
-        }
-        if let Some(parent) = nodes.get_mut(parent_id) {
-            parent.children.reserve(count);
-            for id in base_id..base_id + count {
-                parent.children.push(id);
+    // Acquire arena lock ONCE for a fast contiguous append; construct recursion list outside the lock.
+    let recurse_targets: Vec<(NodeId, Vec<u16>)> = if !batch_nodes.is_empty() {
+        let base_id = {
+            let mut nodes = ctx
+                .arena
+                .lock()
+                .map_err(|_| "Scanner arena mutex poisoned".to_string())?;
+            let base_id = nodes.len();
+            let count = batch_nodes.len();
+            for (offset, node) in batch_nodes.iter_mut().enumerate() {
+                node.id = base_id + offset;
             }
-        }
+            nodes.append(&mut batch_nodes);
+            if let Some(parent) = nodes.get_mut(parent_id) {
+                parent.children.extend(base_id..base_id + count);
+            }
+            base_id
+        };
 
-        for (batch_idx, child_wide) in subdir_paths {
-            recurse_targets.push((base_id + batch_idx, child_wide));
-        }
-    }
+        subdir_paths
+            .into_iter()
+            .map(|(batch_idx, child_wide)| (base_id + batch_idx, child_wide))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Emit initial snapshot immediately once root's top-level entries are discovered,
     // or whenever the adaptive streaming interval elapses.
@@ -554,6 +594,68 @@ fn scan_dir_live_win32(
     }
 
     Ok(())
+}
+
+/// Best-effort enablement of `SeBackupPrivilege` so elevated Win32 scans avoid unnecessary
+/// `Access Denied` errors on protected system folders. Silent no-op when non-elevated.
+#[cfg(windows)]
+fn try_enable_backup_privilege() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .is_err()
+        {
+            return;
+        }
+        struct TokenGuard(HANDLE);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        let _guard = TokenGuard(token);
+
+        let mut luid = LUID::default();
+        if LookupPrivilegeValueW(None, SE_BACKUP_NAME, &mut luid).is_err() {
+            return;
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+    }
+}
+
+/// Fast UTF-16 to `String` conversion with a zero-overhead ASCII fast path (99%+ of Windows names).
+#[cfg(windows)]
+#[inline]
+fn utf16_to_string_fast(slice: &[u16]) -> String {
+    if slice.iter().all(|&c| c < 0x80) {
+        let mut s = String::with_capacity(slice.len());
+        for &c in slice {
+            s.push(c as u8 as char);
+        }
+        s
+    } else {
+        String::from_utf16_lossy(slice)
+    }
 }
 
 /// Converts a filesystem path into a normalized Win32 extended-length UTF-16 base path
@@ -730,30 +832,30 @@ fn scan_dir_live_portable(
             .fetch_add(local_bytes, Ordering::Relaxed);
     }
 
-    let mut recurse_targets: Vec<(NodeId, PathBuf)> = Vec::with_capacity(subdir_paths.len());
-    if !batch_nodes.is_empty() {
-        let mut nodes = ctx
-            .arena
-            .lock()
-            .map_err(|_| "Scanner arena mutex poisoned".to_string())?;
-        let base_id = nodes.len();
-        let count = batch_nodes.len();
-        nodes.reserve(count);
-        for (offset, mut node) in batch_nodes.into_iter().enumerate() {
-            node.id = base_id + offset;
-            node.parent = Some(parent_id);
-            nodes.push(node);
-        }
-        if let Some(parent) = nodes.get_mut(parent_id) {
-            parent.children.reserve(count);
-            for id in base_id..base_id + count {
-                parent.children.push(id);
+    let recurse_targets: Vec<(NodeId, PathBuf)> = if !batch_nodes.is_empty() {
+        let base_id = {
+            let mut nodes = ctx
+                .arena
+                .lock()
+                .map_err(|_| "Scanner arena mutex poisoned".to_string())?;
+            let base_id = nodes.len();
+            let count = batch_nodes.len();
+            for (offset, node) in batch_nodes.iter_mut().enumerate() {
+                node.id = base_id + offset;
             }
-        }
-        for (batch_idx, child_path) in subdir_paths {
-            recurse_targets.push((base_id + batch_idx, child_path));
-        }
-    }
+            nodes.append(&mut batch_nodes);
+            if let Some(parent) = nodes.get_mut(parent_id) {
+                parent.children.extend(base_id..base_id + count);
+            }
+            base_id
+        };
+        subdir_paths
+            .into_iter()
+            .map(|(batch_idx, child_path)| (base_id + batch_idx, child_path))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     ctx.maybe_emit_snapshot(is_root && !recurse_targets.is_empty());
 

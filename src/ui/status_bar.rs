@@ -12,12 +12,62 @@ pub enum StatusBarAction {
     RunAsAdmin,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CacheStatus {
+    #[default]
+    None,
+    CheckingChanges,
+    UpToDateUsn {
+        elapsed_ms: u64,
+    },
+    SyncedUsn {
+        changed_dirs: usize,
+        elapsed_ms: u64,
+    },
+    RefreshingInBackground,
+}
+
+impl CacheStatus {
+    pub fn badge_label(&self) -> Option<String> {
+        match self {
+            CacheStatus::None => None,
+            CacheStatus::CheckingChanges => Some("Cached • Checking changes...".to_string()),
+            CacheStatus::UpToDateUsn { elapsed_ms } => {
+                Some(format!("Up to date • USN ({elapsed_ms} ms)"))
+            }
+            CacheStatus::SyncedUsn {
+                changed_dirs,
+                elapsed_ms,
+            } => {
+                let noun = if *changed_dirs == 1 {
+                    "folder"
+                } else {
+                    "folders"
+                };
+                Some(format!(
+                    "Synced {} {noun} • USN ({elapsed_ms} ms)",
+                    format_count(*changed_dirs as u64)
+                ))
+            }
+            CacheStatus::RefreshingInBackground => Some("Cached • Refreshing...".to_string()),
+        }
+    }
+
+    pub fn is_verified(&self) -> bool {
+        matches!(
+            self,
+            CacheStatus::UpToDateUsn { .. } | CacheStatus::SyncedUsn { .. }
+        )
+    }
+}
+
 pub fn show_status_bar(
     ui: &mut Ui,
     palette: &Palette,
     tree: Option<&ScanTree>,
     is_scanning: bool,
     progress: Option<&ProgressSnapshot>,
+    cache_status: &CacheStatus,
     is_elevated: bool,
 ) -> StatusBarAction {
     let mut action = StatusBarAction::None;
@@ -37,6 +87,15 @@ pub fn show_status_bar(
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 if is_scanning {
+                    if let Some(label) = cache_status.badge_label() {
+                        draw_badge(
+                            ui,
+                            &label,
+                            palette.bg_badge,
+                            palette.text_secondary,
+                            Some(palette.border_subtle),
+                        );
+                    }
                     if let Some(snap) = progress {
                         ui.label(
                             RichText::new("Scanning")
@@ -152,6 +211,23 @@ pub fn show_status_bar(
                     ),
                 };
                 draw_badge(ui, stats.engine.label(), badge_bg, badge_fg, badge_border);
+
+                if let Some(label) = cache_status.badge_label() {
+                    let (c_bg, c_fg, c_border) = if cache_status.is_verified() {
+                        (
+                            palette.badge_mft_bg,
+                            palette.badge_mft_fg,
+                            Some(palette.badge_mft_border),
+                        )
+                    } else {
+                        (
+                            palette.bg_badge,
+                            palette.text_secondary,
+                            Some(palette.border_subtle),
+                        )
+                    };
+                    draw_badge(ui, &label, c_bg, c_fg, c_border);
+                }
 
                 toolbar_divider(ui, palette, 14.0);
 

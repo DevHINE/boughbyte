@@ -23,12 +23,18 @@ pub enum ChartsAction {
 pub fn show_extensions_tab(
     ui: &mut Ui,
     analytics: &ScanAnalytics,
+    is_partial: bool,
     palette: &Palette,
     display_mode: DisplayMode,
     size_unit: SizeUnit,
 ) {
     if analytics.extensions.is_empty() {
-        empty_chart_placeholder(ui, palette, "No file extension data available");
+        let msg = if is_partial {
+            "Calculating breakdown as scan finishes..."
+        } else {
+            "No file extension data available"
+        };
+        empty_chart_placeholder(ui, palette, msg);
         return;
     }
 
@@ -266,13 +272,19 @@ pub fn show_extensions_tab(
 pub fn show_top_files_tab(
     ui: &mut Ui,
     analytics: &ScanAnalytics,
+    is_partial: bool,
     palette: &Palette,
     size_unit: SizeUnit,
 ) -> ChartsAction {
     let mut action = ChartsAction::None;
 
     if analytics.top_files.is_empty() {
-        empty_chart_placeholder(ui, palette, "No files found in this scan");
+        let msg = if is_partial {
+            "Calculating breakdown as scan finishes..."
+        } else {
+            "No files found in this scan"
+        };
+        empty_chart_placeholder(ui, palette, msg);
         return action;
     }
 
@@ -461,6 +473,7 @@ pub fn show_top_files_tab(
 pub fn show_file_ages_tab(
     ui: &mut Ui,
     analytics: &ScanAnalytics,
+    is_partial: bool,
     palette: &Palette,
     display_mode: DisplayMode,
     size_unit: SizeUnit,
@@ -468,7 +481,12 @@ pub fn show_file_ages_tab(
     let use_size = display_mode == DisplayMode::Size;
     let total_files: u64 = analytics.age_buckets.iter().map(|b| b.file_count).sum();
     if total_files == 0 {
-        empty_chart_placeholder(ui, palette, "No file age data available");
+        let msg = if is_partial {
+            "Calculating breakdown as scan finishes..."
+        } else {
+            "No file age data available"
+        };
+        empty_chart_placeholder(ui, palette, msg);
         return;
     }
 

@@ -10,7 +10,7 @@ pub mod update_banner;
 use crate::ui::charts::{
     ChartsAction, show_extensions_tab, show_file_ages_tab, show_top_files_tab,
 };
-use crate::ui::status_bar::{StatusBarAction, show_status_bar};
+use crate::ui::status_bar::{CacheStatus, StatusBarAction, show_status_bar};
 use crate::ui::text::{install_unicode_fallback_fonts, shape_for_display};
 use crate::ui::theme::{
     Palette, ThemeMode, apply_theme, draw_animated_scan_bar, draw_close_icon, draw_progress_bar,
@@ -18,13 +18,15 @@ use crate::ui::theme::{
 };
 use crate::ui::toolbar::{ToolbarAction, ToolbarState, show_toolbar};
 use crate::ui::tree_view::{
-    TreeAction, TreeViewState, VisibleColumns, find_node_by_full_path, find_node_by_rel_path,
-    rel_path_segments,
+    ColumnWidths, TreeAction, TreeViewState, VisibleColumns, find_node_by_full_path,
+    find_node_by_rel_path, rel_path_segments,
 };
 use crate::ui::treemap::{TreemapAction, TreemapView};
 use crate::ui::update_banner::{UpdateBannerAction, UpdateBannerState};
+use boughbyte::cache::{self, SyncOutcome};
 use boughbyte::model::{
-    DisplayMode, DriveInfo, NodeId, ScanProgress, ScanStats, ScanTree, SizeUnit, format_bytes,
+    DisplayMode, DriveInfo, NodeId, ScanProgress, ScanStats, ScanTree, SizeUnit, SortColumn,
+    SortDir, format_bytes,
 };
 use boughbyte::scanner;
 use boughbyte::scanner::context_menu::{
@@ -50,8 +52,9 @@ enum ScanTarget {
     AllDisks,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RightTab {
+    #[default]
     Treemap,
     Extensions,
     TopFiles,
@@ -76,6 +79,10 @@ impl RightTab {
     }
 }
 
+fn default_ui_zoom() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -86,6 +93,16 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     pub group_files: bool,
     pub split_fraction: f32,
+    pub right_panel_width: Option<f32>,
+    pub right_tab: RightTab,
+    pub sort_column: SortColumn,
+    pub sort_dir: SortDir,
+    pub column_widths: ColumnWidths,
+    pub window_size: Option<[f32; 2]>,
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: f32,
+    pub enable_scan_cache: bool,
+    pub last_scan_target: Option<String>,
     pub always_run_as_admin: bool,
     pub admin_prompt_dismissed: bool,
     pub explorer_context_menu: bool,
@@ -103,6 +120,15 @@ impl Default for AppSettings {
             auto_check_updates: true,
             group_files: true,
             split_fraction: 0.56,
+            right_panel_width: None,
+            right_tab: RightTab::Treemap,
+            sort_column: SortColumn::Allocated,
+            sort_dir: SortDir::Desc,
+            column_widths: ColumnWidths::default(),
+            window_size: None,
+            ui_zoom: default_ui_zoom(),
+            enable_scan_cache: true,
+            last_scan_target: None,
             always_run_as_admin: false,
             admin_prompt_dismissed: false,
             explorer_context_menu: true,
@@ -113,8 +139,56 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
+    pub const MIN_WINDOW_SIZE: [f32; 2] = [920.0, 580.0];
+    pub const MAX_WINDOW_SIZE: [f32; 2] = [3840.0, 2160.0];
+    pub const MIN_UI_ZOOM: f32 = 0.75;
+    pub const MAX_UI_ZOOM: f32 = 1.75;
+    pub const UI_ZOOM_STEP: f32 = 0.10;
+
     pub fn settings_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("BoughByte").join("settings.json"))
+    }
+
+    pub fn clamp_ui_zoom(zoom: f32) -> f32 {
+        if !zoom.is_finite() {
+            return default_ui_zoom();
+        }
+        ((zoom.clamp(Self::MIN_UI_ZOOM, Self::MAX_UI_ZOOM)) * 100.0).round() / 100.0
+    }
+
+    pub fn clamped_window_size(&self) -> [f32; 2] {
+        match self.window_size {
+            Some([w, h]) if w.is_finite() && h.is_finite() => [
+                w.clamp(Self::MIN_WINDOW_SIZE[0], Self::MAX_WINDOW_SIZE[0]),
+                h.clamp(Self::MIN_WINDOW_SIZE[1], Self::MAX_WINDOW_SIZE[1]),
+            ],
+            _ => Self::DEFAULT_WINDOW_SIZE,
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.column_widths = self.column_widths.sanitized();
+        self.ui_zoom = Self::clamp_ui_zoom(self.ui_zoom);
+        if !self.split_fraction.is_finite() {
+            self.split_fraction = 0.56;
+        } else {
+            self.split_fraction = self.split_fraction.clamp(0.28, 0.78);
+        }
+        self.right_panel_width = self
+            .right_panel_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(280.0, 2400.0));
+        self.window_size = self
+            .window_size
+            .filter(|[w, h]| w.is_finite() && h.is_finite())
+            .map(|[w, h]| {
+                [
+                    w.clamp(Self::MIN_WINDOW_SIZE[0], Self::MAX_WINDOW_SIZE[0]),
+                    h.clamp(Self::MIN_WINDOW_SIZE[1], Self::MAX_WINDOW_SIZE[1]),
+                ]
+            });
+        self
     }
 
     pub fn load() -> Self {
@@ -123,7 +197,8 @@ impl AppSettings {
         };
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .map(Self::sanitized)
             .unwrap_or_default()
     }
 
@@ -152,6 +227,11 @@ impl AppSettings {
 
 enum ScanEvent {
     Snapshot(ScanTree),
+    UsnSyncFinished {
+        tree: Option<ScanTree>,
+        outcome: SyncOutcome,
+    },
+    FallbackToFullScan,
     Finished(Result<ScanTree, String>),
 }
 
@@ -286,6 +366,8 @@ pub struct BoughByteApp {
     tree: Option<ScanTree>,
     tree_gen: u64,
     active_scan: Option<ActiveScan>,
+    cache_status: CacheStatus,
+    cached_cache_bytes: u64,
     animated_counters: AnimatedCounters,
 
     tree_view: TreeViewState,
@@ -304,6 +386,8 @@ pub struct BoughByteApp {
 
     toast: Option<Toast>,
     theme_applied: Option<ThemeMode>,
+    pending_settings_save_at: Option<Instant>,
+    last_observed_window_size: Option<[f32; 2]>,
 }
 
 impl BoughByteApp {
@@ -316,8 +400,16 @@ impl BoughByteApp {
         updater::cleanup_old_binary();
 
         let settings = AppSettings::load();
+        // Sync native Win32 Shell context menu dark/light mode with BoughByte's theme.
+        scanner::set_native_menu_dark_mode(settings.theme == ThemeMode::Dark);
+        // Disable egui's built-in unpersisted zoom so BoughByte owns Ctrl+/Ctrl-/Ctrl+0/Ctrl+Wheel
+        // and persists zoom_factor cleanly across launches.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(settings.ui_zoom);
+
         let drives = scanner::list_drives();
         let is_elevated = scanner::is_elevated();
+        let cached_cache_bytes = cache::cache_total_bytes();
 
         // Auto-sync HKCU Windows Explorer context menu on startup when enabled so portable .exe
         // automatically registers "Scan with BoughByte" with its icon.
@@ -330,6 +422,11 @@ impl BoughByteApp {
 
         let mut tree_view = TreeViewState::default();
         tree_view.group_files = settings.group_files;
+        tree_view.sort_col = settings.sort_column;
+        tree_view.sort_dir = settings.sort_dir;
+
+        let initial_right_tab = settings.right_tab;
+        let initial_window_size = settings.window_size;
 
         let mut app = Self {
             settings,
@@ -341,10 +438,12 @@ impl BoughByteApp {
             tree: None,
             tree_gen: 0,
             active_scan: None,
+            cache_status: CacheStatus::None,
+            cached_cache_bytes,
             animated_counters: AnimatedCounters::default(),
             tree_view,
             treemap: TreemapView::default(),
-            right_tab: RightTab::Treemap,
+            right_tab: initial_right_tab,
             filter_text: String::new(),
             context_menu_rx: None,
             show_admin_modal,
@@ -354,6 +453,8 @@ impl BoughByteApp {
             update_rx: None,
             toast: None,
             theme_applied: None,
+            pending_settings_save_at: None,
+            last_observed_window_size: initial_window_size,
         };
 
         if app.settings.auto_check_updates {
@@ -362,6 +463,20 @@ impl BoughByteApp {
 
         if let Some(path) = initial_path {
             app.start_scan_target(path);
+        } else if app.settings.enable_scan_cache
+            && let Some(last) = app.settings.last_scan_target.clone()
+        {
+            if last == cache::ALL_DISKS_CACHE_KEY {
+                if cache::cache_file_path(cache::ALL_DISKS_CACHE_KEY).is_some_and(|p| p.exists()) {
+                    app.start_scan_all_disks_internal(false);
+                }
+            } else {
+                let p = PathBuf::from(&last);
+                let key = cache::cache_key_for_path(&p);
+                if p.exists() && cache::cache_file_path(&key).is_some_and(|f| f.exists()) {
+                    app.start_scan_internal(p, None, false);
+                }
+            }
         }
 
         app
@@ -375,6 +490,119 @@ impl BoughByteApp {
         });
     }
 
+    fn mark_settings_dirty(&mut self) {
+        self.pending_settings_save_at = Some(Instant::now() + Duration::from_millis(400));
+    }
+
+    fn save_settings_now(&mut self) {
+        self.pending_settings_save_at = None;
+        self.settings.save();
+    }
+
+    fn flush_debounced_settings(&mut self) {
+        if self
+            .pending_settings_save_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.save_settings_now();
+        }
+    }
+
+    fn track_window_size(&mut self, ctx: &egui::Context) {
+        let (viewport_size, is_minimized, is_maximized) = ctx.input(|i| {
+            let vp = i.viewport();
+            let sz = vp
+                .inner_rect
+                .map(|r| r.size())
+                .unwrap_or_else(|| i.screen_rect().size());
+            (
+                sz,
+                vp.minimized.unwrap_or(false),
+                vp.maximized.unwrap_or(false),
+            )
+        });
+        let zoom = ctx.zoom_factor().max(0.1);
+        let os_logical = viewport_size * zoom;
+        if is_minimized
+            || is_maximized
+            || !os_logical.x.is_finite()
+            || !os_logical.y.is_finite()
+            || os_logical.x < AppSettings::MIN_WINDOW_SIZE[0]
+            || os_logical.y < AppSettings::MIN_WINDOW_SIZE[1]
+        {
+            return;
+        }
+        let next = [
+            os_logical
+                .x
+                .clamp(
+                    AppSettings::MIN_WINDOW_SIZE[0],
+                    AppSettings::MAX_WINDOW_SIZE[0],
+                )
+                .round(),
+            os_logical
+                .y
+                .clamp(
+                    AppSettings::MIN_WINDOW_SIZE[1],
+                    AppSettings::MAX_WINDOW_SIZE[1],
+                )
+                .round(),
+        ];
+        match self.last_observed_window_size {
+            None => {
+                // Record initial size without triggering a spurious save on startup.
+                self.last_observed_window_size = Some(next);
+            }
+            Some(prev) if (prev[0] - next[0]).abs() >= 1.0 || (prev[1] - next[1]).abs() >= 1.0 => {
+                self.last_observed_window_size = Some(next);
+                self.settings.window_size = Some(next);
+                self.mark_settings_dirty();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_ui_zoom(&mut self, ctx: &egui::Context, next: f32, force_toast: bool) {
+        let clamped = AppSettings::clamp_ui_zoom(next);
+        let changed = (clamped - self.settings.ui_zoom).abs() >= 0.005;
+        if changed {
+            self.settings.ui_zoom = clamped;
+            ctx.set_zoom_factor(clamped);
+            self.save_settings_now();
+        }
+        if changed || force_toast {
+            self.show_toast(format!("Zoom {:.0}%", clamped * 100.0), false);
+        }
+    }
+
+    fn load_cached_tree_into_ui(&mut self, mut cached_tree: ScanTree) {
+        cached_tree.sort_children(self.tree_view.sort_col, self.tree_view.sort_dir);
+        let root_id = cached_tree.root;
+        self.tree_view.reset_for_tree(&cached_tree);
+        self.treemap.reset(root_id);
+
+        if let Some(ref target_file) = self.pending_select_path.clone()
+            && let Some(nid) = cached_tree
+                .find_by_path(target_file)
+                .or_else(|| find_node_by_full_path(&cached_tree, target_file))
+        {
+            self.tree_view.reveal_and_select(
+                &cached_tree,
+                nid,
+                &self.filter_text,
+                self.settings.display_mode,
+            );
+            if let Some(parent_id) = cached_tree.get(nid).and_then(|n| n.parent) {
+                self.treemap.set_root(parent_id);
+            }
+            self.pending_select_path = None;
+        }
+
+        self.tree = Some(cached_tree);
+        self.tree_gen = self.tree_gen.wrapping_add(1);
+        self.tree_view.mark_dirty();
+    }
+
     /// Starts scanning a CLI or user-picked target:
     /// - Folder or drive -> scans that exact folder/drive.
     /// - File -> scans its parent directory and automatically selects & highlights that exact file.
@@ -384,17 +612,21 @@ impl BoughByteApp {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| path.clone());
-            self.start_scan_internal(parent, Some(path));
+            self.start_scan_internal(parent, Some(path), false);
         } else {
-            self.start_scan_internal(path, None);
+            self.start_scan_internal(path, None, false);
         }
     }
 
     fn start_scan(&mut self, path: PathBuf) {
-        self.start_scan_internal(path, None);
+        self.start_scan_internal(path, None, false);
     }
 
     fn start_scan_all_disks(&mut self) {
+        self.start_scan_all_disks_internal(false);
+    }
+
+    fn start_scan_all_disks_internal(&mut self, force_full_scan: bool) {
         if let Some(active) = self.active_scan.take() {
             active.progress.cancel();
         }
@@ -408,6 +640,93 @@ impl BoughByteApp {
         let same_root = self.tree.as_ref().is_some_and(|t| t.is_virtual_root);
         self.current_target = Some(ScanTarget::AllDisks);
         self.pending_select_path = None;
+        if self.settings.last_scan_target.as_deref() != Some(cache::ALL_DISKS_CACHE_KEY) {
+            self.settings.last_scan_target = Some(cache::ALL_DISKS_CACHE_KEY.to_string());
+            self.mark_settings_dirty();
+        }
+
+        let save_cache = self.settings.enable_scan_cache;
+        let cache_key = cache::ALL_DISKS_CACHE_KEY.to_string();
+
+        if !force_full_scan
+            && save_cache
+            && let Some(cached) = cache::load_cached_scan(&cache_key)
+            && cached.tree.is_virtual_root
+        {
+            let progress = ScanProgress::new();
+            let progress_thread = Arc::clone(&progress);
+            let progress_check = Arc::clone(&progress);
+            let drives_thread = self.drives.clone();
+            let (tx, rx) = mpsc::channel();
+            let tx_snap = tx.clone();
+
+            if !cached.checkpoints.is_empty() {
+                let mut delta_tree = cached.tree.clone();
+                let checkpoints = cached.checkpoints;
+                self.load_cached_tree_into_ui(cached.tree);
+                self.cache_status = CacheStatus::CheckingChanges;
+
+                std::thread::spawn(move || {
+                    if let Some((new_cps, outcome)) =
+                        cache::try_apply_drive_usn_delta(&mut delta_tree, &checkpoints, true)
+                    {
+                        let _ = cache::save_cached_scan(&cache_key, &delta_tree, &new_cps);
+                        let tree_out = matches!(outcome, SyncOutcome::DeltaPatched { .. })
+                            .then_some(delta_tree);
+                        let _ = tx.send(ScanEvent::UsnSyncFinished {
+                            tree: tree_out,
+                            outcome,
+                        });
+                        return;
+                    }
+                    let _ = tx.send(ScanEvent::FallbackToFullScan);
+                    let pre_cps = cache::query_all_drives_checkpoints(&drives_thread);
+                    let res = scanner::scan_all_disks_streaming(
+                        &drives_thread,
+                        progress_thread,
+                        move |snap| {
+                            let _ = tx_snap.send(ScanEvent::Snapshot(snap));
+                        },
+                    );
+                    if let Ok(ref final_tree) = res
+                        && !progress_check.is_cancelled()
+                    {
+                        let _ = cache::save_cached_scan(&cache_key, final_tree, &pre_cps);
+                    }
+                    let _ = tx.send(ScanEvent::Finished(res));
+                });
+            } else {
+                self.load_cached_tree_into_ui(cached.tree);
+                self.cache_status = CacheStatus::RefreshingInBackground;
+
+                std::thread::spawn(move || {
+                    let pre_cps = cache::query_all_drives_checkpoints(&drives_thread);
+                    let res = scanner::scan_all_disks_streaming(
+                        &drives_thread,
+                        progress_thread,
+                        move |snap| {
+                            let _ = tx_snap.send(ScanEvent::Snapshot(snap));
+                        },
+                    );
+                    if let Ok(ref final_tree) = res
+                        && !progress_check.is_cancelled()
+                    {
+                        let _ = cache::save_cached_scan(&cache_key, final_tree, &pre_cps);
+                    }
+                    let _ = tx.send(ScanEvent::Finished(res));
+                });
+            }
+
+            self.animated_counters.reset();
+            self.active_scan = Some(ActiveScan {
+                progress,
+                rx,
+                first_snapshot_applied: true,
+            });
+            return;
+        }
+
+        self.cache_status = CacheStatus::None;
 
         // Seed immediate live "This PC (All Disks)" virtual root listing all drives
         // so the UI populates instantly with zero waiting screen!
@@ -422,15 +741,27 @@ impl BoughByteApp {
 
         let progress = ScanProgress::new();
         let progress_thread = Arc::clone(&progress);
+        let progress_check = Arc::clone(&progress);
         let drives_thread = self.drives.clone();
         let (tx, rx) = mpsc::channel();
         let tx_snap = tx.clone();
 
         std::thread::spawn(move || {
+            let pre_cps = if save_cache {
+                cache::query_all_drives_checkpoints(&drives_thread)
+            } else {
+                Vec::new()
+            };
             let res =
                 scanner::scan_all_disks_streaming(&drives_thread, progress_thread, move |snap| {
                     let _ = tx_snap.send(ScanEvent::Snapshot(snap));
                 });
+            if save_cache
+                && let Ok(ref final_tree) = res
+                && !progress_check.is_cancelled()
+            {
+                let _ = cache::save_cached_scan(&cache_key, final_tree, &pre_cps);
+            }
             let _ = tx.send(ScanEvent::Finished(res));
         });
 
@@ -443,7 +774,12 @@ impl BoughByteApp {
         });
     }
 
-    fn start_scan_internal(&mut self, scan_root: PathBuf, select_file: Option<PathBuf>) {
+    fn start_scan_internal(
+        &mut self,
+        scan_root: PathBuf,
+        select_file: Option<PathBuf>,
+        force_full_scan: bool,
+    ) {
         if let Some(active) = self.active_scan.take() {
             active.progress.cancel();
         }
@@ -457,6 +793,91 @@ impl BoughByteApp {
 
         self.current_target = Some(ScanTarget::Path(scan_root.clone()));
         self.pending_select_path = select_file;
+        let target_str = scan_root.to_string_lossy().to_string();
+        if self.settings.last_scan_target.as_deref() != Some(target_str.as_str()) {
+            self.settings.last_scan_target = Some(target_str);
+            self.mark_settings_dirty();
+        }
+
+        let save_cache = self.settings.enable_scan_cache;
+        let cache_key = cache::cache_key_for_path(&scan_root);
+
+        if !force_full_scan
+            && save_cache
+            && let Some(cached) = cache::load_cached_scan(&cache_key)
+            && !cached.tree.is_virtual_root
+        {
+            let progress = ScanProgress::new();
+            let progress_thread = Arc::clone(&progress);
+            let progress_check = Arc::clone(&progress);
+            let (tx, rx) = mpsc::channel();
+            let tx_snap = tx.clone();
+
+            if !cached.checkpoints.is_empty() {
+                let mut delta_tree = cached.tree.clone();
+                let checkpoints = cached.checkpoints;
+                self.load_cached_tree_into_ui(cached.tree);
+                self.cache_status = CacheStatus::CheckingChanges;
+
+                std::thread::spawn(move || {
+                    if let Some((new_cps, outcome)) =
+                        cache::try_apply_drive_usn_delta(&mut delta_tree, &checkpoints, false)
+                    {
+                        let _ = cache::save_cached_scan(&cache_key, &delta_tree, &new_cps);
+                        let tree_out = matches!(outcome, SyncOutcome::DeltaPatched { .. })
+                            .then_some(delta_tree);
+                        let _ = tx.send(ScanEvent::UsnSyncFinished {
+                            tree: tree_out,
+                            outcome,
+                        });
+                        return;
+                    }
+                    let _ = tx.send(ScanEvent::FallbackToFullScan);
+                    let pre_cps: Vec<_> = cache::query_drive_checkpoint(&scan_root)
+                        .into_iter()
+                        .collect();
+                    let res =
+                        scanner::scan_path_streaming(&scan_root, progress_thread, move |snap| {
+                            let _ = tx_snap.send(ScanEvent::Snapshot(snap));
+                        });
+                    if let Ok(ref final_tree) = res
+                        && !progress_check.is_cancelled()
+                    {
+                        let _ = cache::save_cached_scan(&cache_key, final_tree, &pre_cps);
+                    }
+                    let _ = tx.send(ScanEvent::Finished(res));
+                });
+            } else {
+                self.load_cached_tree_into_ui(cached.tree);
+                self.cache_status = CacheStatus::RefreshingInBackground;
+
+                std::thread::spawn(move || {
+                    let pre_cps: Vec<_> = cache::query_drive_checkpoint(&scan_root)
+                        .into_iter()
+                        .collect();
+                    let res =
+                        scanner::scan_path_streaming(&scan_root, progress_thread, move |snap| {
+                            let _ = tx_snap.send(ScanEvent::Snapshot(snap));
+                        });
+                    if let Ok(ref final_tree) = res
+                        && !progress_check.is_cancelled()
+                    {
+                        let _ = cache::save_cached_scan(&cache_key, final_tree, &pre_cps);
+                    }
+                    let _ = tx.send(ScanEvent::Finished(res));
+                });
+            }
+
+            self.animated_counters.reset();
+            self.active_scan = Some(ActiveScan {
+                progress,
+                rx,
+                first_snapshot_applied: true,
+            });
+            return;
+        }
+
+        self.cache_status = CacheStatus::None;
 
         // Seed an immediate root tree if switching targets or starting fresh so the UI NEVER
         // blocks on a spinner overlay — folders & sizes populate live in front of the user!
@@ -465,6 +886,7 @@ impl BoughByteApp {
                 scan_root.clone(),
                 ScanStats {
                     root_path: scan_root.clone(),
+                    is_partial: true,
                     ..Default::default()
                 },
             );
@@ -477,13 +899,27 @@ impl BoughByteApp {
 
         let progress = ScanProgress::new();
         let progress_thread = Arc::clone(&progress);
+        let progress_check = Arc::clone(&progress);
         let (tx, rx) = mpsc::channel();
         let tx_snap = tx.clone();
 
         std::thread::spawn(move || {
+            let pre_cps: Vec<_> = if save_cache {
+                cache::query_drive_checkpoint(&scan_root)
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let res = scanner::scan_path_streaming(&scan_root, progress_thread, move |snap| {
                 let _ = tx_snap.send(ScanEvent::Snapshot(snap));
             });
+            if save_cache
+                && let Ok(ref final_tree) = res
+                && !progress_check.is_cancelled()
+            {
+                let _ = cache::save_cached_scan(&cache_key, final_tree, &pre_cps);
+            }
             let _ = tx.send(ScanEvent::Finished(res));
         });
 
@@ -579,7 +1015,7 @@ impl BoughByteApp {
             self.drives = scanner::list_drives();
             if !is_virtual {
                 self.settings.push_recent(&root_path);
-                self.settings.save();
+                self.save_settings_now();
             }
         }
     }
@@ -590,6 +1026,8 @@ impl BoughByteApp {
         };
 
         let mut latest_snapshot: Option<ScanTree> = None;
+        let mut usn_finished: Option<(Option<ScanTree>, SyncOutcome)> = None;
+        let mut fallback_to_full = false;
         let mut finished: Option<Result<ScanTree, String>> = None;
         let mut disconnected = false;
 
@@ -598,6 +1036,13 @@ impl BoughByteApp {
             match active.rx.try_recv() {
                 Ok(ScanEvent::Snapshot(snap)) => {
                     latest_snapshot = Some(snap);
+                }
+                Ok(ScanEvent::UsnSyncFinished { tree, outcome }) => {
+                    usn_finished = Some((tree, outcome));
+                    break;
+                }
+                Ok(ScanEvent::FallbackToFullScan) => {
+                    fallback_to_full = true;
                 }
                 Ok(ScanEvent::Finished(res)) => {
                     finished = Some(res);
@@ -613,11 +1058,48 @@ impl BoughByteApp {
 
         let is_first = !active.first_snapshot_applied;
 
-        if let Some(res) = finished {
+        if fallback_to_full {
+            self.cache_status = CacheStatus::RefreshingInBackground;
+        }
+
+        if let Some((patched_tree, outcome)) = usn_finished {
             self.active_scan = None;
+            match outcome {
+                SyncOutcome::InstantUpToDate { elapsed_ms } => {
+                    self.cache_status = CacheStatus::UpToDateUsn { elapsed_ms };
+                    self.drives = scanner::list_drives();
+                    if let Some(ref tree) = self.tree
+                        && !tree.is_virtual_root
+                    {
+                        let rp = tree.root_path.clone();
+                        self.settings.push_recent(&rp);
+                        self.save_settings_now();
+                    }
+                }
+                SyncOutcome::DeltaPatched {
+                    changed_dirs,
+                    elapsed_ms,
+                } => {
+                    if let Some(tree) = patched_tree {
+                        self.apply_incoming_tree(tree, true, false);
+                    }
+                    self.cache_status = CacheStatus::SyncedUsn {
+                        changed_dirs,
+                        elapsed_ms,
+                    };
+                }
+                SyncOutcome::FullRescan => {
+                    self.cache_status = CacheStatus::None;
+                }
+            }
+            self.cached_cache_bytes = cache::cache_total_bytes();
+        } else if let Some(res) = finished {
+            self.active_scan = None;
+            self.cache_status = CacheStatus::None;
             match res {
                 Ok(tree) => {
                     self.apply_incoming_tree(tree, true, is_first);
+                    self.cached_cache_bytes = cache::cache_total_bytes();
                 }
                 Err(err) => {
                     if !err.to_ascii_lowercase().contains("cancel") {
@@ -701,14 +1183,22 @@ impl BoughByteApp {
                         .map(Path::to_path_buf)
                         .unwrap_or(reply.path)
                 };
-                self.start_scan(target);
+                self.start_scan_internal(target, None, true);
             }
             Ok(NativeMenuResult::Custom(BoughByteMenuAction::FocusInTreemap)) => {
+                let mut changed = false;
                 if !self.settings.show_right_panel {
                     self.settings.show_right_panel = true;
-                    self.settings.save();
+                    changed = true;
                 }
-                self.right_tab = RightTab::Treemap;
+                if self.right_tab != RightTab::Treemap {
+                    self.right_tab = RightTab::Treemap;
+                    self.settings.right_tab = RightTab::Treemap;
+                    changed = true;
+                }
+                if changed {
+                    self.save_settings_now();
+                }
                 if let Some(ref tree) = self.tree {
                     let focus_id = if reply.is_dir {
                         reply.node_id
@@ -943,8 +1433,8 @@ impl BoughByteApp {
 
     fn refresh_current_target(&mut self) {
         match self.current_target.clone() {
-            Some(ScanTarget::Path(p)) => self.start_scan(p),
-            Some(ScanTarget::AllDisks) => self.start_scan_all_disks(),
+            Some(ScanTarget::Path(p)) => self.start_scan_internal(p, None, true),
+            Some(ScanTarget::AllDisks) => self.start_scan_all_disks_internal(true),
             None => {}
         }
     }
@@ -1024,9 +1514,9 @@ impl BoughByteApp {
                                 RichText::new("Scan All Disks (This PC)")
                                     .strong()
                                     .size(13.0)
-                                    .color(palette.accent_text),
+                                    .color(palette.accent_btn_fg),
                             )
-                            .fill(palette.accent)
+                            .fill(palette.accent_btn_bg)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(7))
                             .min_size(Vec2::new(204.0, 36.0));
@@ -1046,13 +1536,13 @@ impl BoughByteApp {
                                 .strong()
                                 .size(13.0)
                                 .color(if self.drives.is_empty() {
-                                    palette.accent_text
+                                    palette.accent_btn_fg
                                 } else {
                                     palette.text_primary
                                 }),
                         )
                         .fill(if self.drives.is_empty() {
-                            palette.accent
+                            palette.accent_btn_bg
                         } else {
                             palette.bg_elevated
                         })
@@ -1241,9 +1731,9 @@ impl BoughByteApp {
                                 RichText::new("Restart as Administrator")
                                     .strong()
                                     .size(12.5)
-                                    .color(palette.accent_text),
+                                    .color(palette.accent_btn_fg),
                             )
-                            .fill(palette.accent)
+                            .fill(palette.accent_btn_bg)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(7))
                             .min_size(Vec2::new(172.0, 32.0));
@@ -1273,14 +1763,14 @@ impl BoughByteApp {
             if self.admin_modal_remember {
                 self.settings.always_run_as_admin = true;
                 self.settings.admin_prompt_dismissed = true;
-                self.settings.save();
+                self.save_settings_now();
             }
             self.show_admin_modal = false;
             self.relaunch_as_admin();
         } else if do_continue {
             if self.admin_modal_remember {
                 self.settings.admin_prompt_dismissed = true;
-                self.settings.save();
+                self.save_settings_now();
             }
             self.show_admin_modal = false;
         }
@@ -1331,10 +1821,16 @@ impl BoughByteApp {
 }
 
 impl eframe::App for BoughByteApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_settings_now();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.poll_context_menu(ctx);
         self.poll_updates();
+        self.track_window_size(ctx);
+        self.flush_debounced_settings();
 
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
 
@@ -1354,12 +1850,50 @@ impl eframe::App for BoughByteApp {
             })
             .clone();
 
-        // Global keyboard shortcuts: Ctrl+F focuses filter, F5 refreshes scan
+        // Global keyboard shortcuts: Ctrl+F focuses filter, F5 refreshes scan, Ctrl+/-/0 & Ctrl+Wheel zoom
         let focus_filter = !self.show_admin_modal
             && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
         let trigger_refresh = !self.show_admin_modal && ctx.input(|i| i.key_pressed(egui::Key::F5));
         if trigger_refresh && self.active_scan.is_none() {
             self.refresh_current_target();
+        }
+        let (zoom_in, zoom_out, zoom_reset, wheel_zoom) = if !self.show_admin_modal {
+            ctx.input(|i| {
+                let zin = i.modifiers.ctrl
+                    && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals));
+                let zout = i.modifiers.ctrl && i.key_pressed(egui::Key::Minus);
+                let zres = i.modifiers.ctrl && i.key_pressed(egui::Key::Num0);
+                let zd = i.zoom_delta();
+                let w = if (zd - 1.0).abs() > 0.001 {
+                    if zd > 1.0 { 1i8 } else { -1i8 }
+                } else if i.modifiers.ctrl && i.raw_scroll_delta.y.abs() > 0.5 {
+                    if i.raw_scroll_delta.y > 0.0 {
+                        1i8
+                    } else {
+                        -1i8
+                    }
+                } else {
+                    0i8
+                };
+                (zin, zout, zres, w)
+            })
+        } else {
+            (false, false, false, 0)
+        };
+        if zoom_reset {
+            self.set_ui_zoom(ctx, 1.0, true);
+        } else if zoom_in || wheel_zoom > 0 {
+            self.set_ui_zoom(
+                ctx,
+                self.settings.ui_zoom + AppSettings::UI_ZOOM_STEP,
+                false,
+            );
+        } else if zoom_out || wheel_zoom < 0 {
+            self.set_ui_zoom(
+                ctx,
+                self.settings.ui_zoom - AppSettings::UI_ZOOM_STEP,
+                false,
+            );
         }
 
         let is_scanning = self.active_scan.is_some();
@@ -1421,6 +1955,9 @@ impl eframe::App for BoughByteApp {
                     show_right_panel: self.settings.show_right_panel,
                     right_tab: self.right_tab,
                     visible_columns: self.settings.visible_columns,
+                    ui_zoom: self.settings.ui_zoom,
+                    enable_scan_cache: self.settings.enable_scan_cache,
+                    cache_bytes: self.cached_cache_bytes,
                     explorer_context_menu: self.settings.explorer_context_menu,
                     always_run_as_admin: self.settings.always_run_as_admin,
                     has_tree: self.tree.is_some(),
@@ -1443,13 +1980,13 @@ impl eframe::App for BoughByteApp {
             ToolbarAction::RunAsAdmin => self.relaunch_as_admin(),
             ToolbarAction::SetDisplayMode(m) => {
                 self.settings.display_mode = m;
-                self.settings.save();
+                self.save_settings_now();
                 self.tree_view.mark_dirty();
                 self.treemap.invalidate();
             }
             ToolbarAction::SetSizeUnit(u) => {
                 self.settings.unit = u;
-                self.settings.save();
+                self.save_settings_now();
             }
             ToolbarAction::ExpandToLevel(lvl) => {
                 if let Some(ref tree) = self.tree {
@@ -1459,28 +1996,56 @@ impl eframe::App for BoughByteApp {
             ToolbarAction::ToggleGroupFiles => {
                 self.tree_view.group_files = !self.tree_view.group_files;
                 self.settings.group_files = self.tree_view.group_files;
-                self.settings.save();
+                self.save_settings_now();
                 self.tree_view.mark_dirty();
             }
             ToolbarAction::SetShowRightPanel(show) => {
                 self.settings.show_right_panel = show;
-                self.settings.save();
+                self.save_settings_now();
             }
             ToolbarAction::SelectRightTab(tab) => {
                 self.right_tab = tab;
-                if !self.settings.show_right_panel {
-                    self.settings.show_right_panel = true;
-                    self.settings.save();
-                }
+                self.settings.right_tab = tab;
+                self.settings.show_right_panel = true;
+                self.save_settings_now();
             }
             ToolbarAction::SetVisibleColumns(cols) => {
                 self.settings.visible_columns = cols;
-                self.settings.save();
+                self.save_settings_now();
             }
+            ToolbarAction::ResetColumnWidths => {
+                self.settings.column_widths = ColumnWidths::default();
+                self.save_settings_now();
+                self.show_toast("Column widths reset to defaults.", false);
+            }
+            ToolbarAction::SetUiZoom(z) => {
+                self.set_ui_zoom(ctx, z, (z - 1.0).abs() < 0.005);
+            }
+            ToolbarAction::SetEnableScanCache(enabled) => {
+                self.settings.enable_scan_cache = enabled;
+                self.save_settings_now();
+                if enabled {
+                    self.show_toast("Instant Scan Cache (USN Delta) enabled.", false);
+                } else {
+                    self.show_toast("Instant Scan Cache disabled.", false);
+                }
+            }
+            ToolbarAction::ClearScanCache => match cache::clear_all_cache() {
+                Ok(removed) => {
+                    self.cached_cache_bytes = cache::cache_total_bytes();
+                    self.cache_status = CacheStatus::None;
+                    let noun = if removed == 1 { "file" } else { "files" };
+                    self.show_toast(format!("Cleared scan cache ({removed} {noun})."), false);
+                }
+                Err(err) => {
+                    self.show_toast(format!("Failed to clear scan cache: {err}"), true);
+                }
+            },
             ToolbarAction::SetTheme(mode) => {
                 if self.settings.theme != mode {
                     self.settings.theme = mode;
-                    self.settings.save();
+                    scanner::set_native_menu_dark_mode(mode == ThemeMode::Dark);
+                    self.save_settings_now();
                     self.theme_applied = None;
                     self.treemap.invalidate();
                 }
@@ -1489,7 +2054,7 @@ impl eframe::App for BoughByteApp {
                 match sync_explorer_context_menu(enabled) {
                     Ok(()) => {
                         self.settings.explorer_context_menu = enabled;
-                        self.settings.save();
+                        self.save_settings_now();
                         if enabled {
                             self.show_toast(
                                 "Added \"Scan with BoughByte\" to Windows Explorer menu.",
@@ -1515,7 +2080,7 @@ impl eframe::App for BoughByteApp {
                 if enabled {
                     self.settings.admin_prompt_dismissed = true;
                 }
-                self.settings.save();
+                self.save_settings_now();
                 if enabled {
                     self.show_toast("BoughByte will start as Administrator next launch.", false);
                 } else {
@@ -1558,6 +2123,7 @@ impl eframe::App for BoughByteApp {
                     self.tree.as_ref(),
                     is_scanning,
                     progress_snap.as_ref(),
+                    &self.cache_status,
                     self.is_elevated,
                 );
             });
@@ -1570,6 +2136,8 @@ impl eframe::App for BoughByteApp {
         let mut treemap_action = TreemapAction::None;
         let mut charts_action = ChartsAction::None;
         let mut hide_right_panel_clicked = false;
+        let mut right_tab_clicked: Option<RightTab> = None;
+        let mut splitter_changed = false;
 
         let anim_time = ctx.input(|i| i.time);
 
@@ -1612,6 +2180,7 @@ impl eframe::App for BoughByteApp {
                             self.settings.display_mode,
                             self.settings.unit,
                             self.settings.visible_columns,
+                            &mut self.settings.column_widths,
                             &self.filter_text,
                             dt,
                             is_scanning,
@@ -1623,8 +2192,14 @@ impl eframe::App for BoughByteApp {
                 // Resizable Split View (Left Directory Tree | Vertical Splitter | Right Analysis Panel)
                 let total_w = avail_rect.width().max(400.0);
                 let splitter_w = 5.0;
-                let left_w = ((total_w - splitter_w) * self.settings.split_fraction)
-                    .clamp(320.0, (total_w - splitter_w - 280.0).max(320.0));
+                let max_left_w = (total_w - splitter_w - 280.0).max(320.0);
+                let left_w = if let Some(saved_right_w) = self.settings.right_panel_width {
+                    let clamped_right =
+                        saved_right_w.clamp(280.0, (total_w - splitter_w - 320.0).max(280.0));
+                    (total_w - splitter_w - clamped_right).clamp(320.0, max_left_w)
+                } else {
+                    ((total_w - splitter_w) * self.settings.split_fraction).clamp(320.0, max_left_w)
+                };
                 let right_w = (total_w - splitter_w - left_w).max(200.0);
 
                 let left_rect =
@@ -1647,11 +2222,14 @@ impl eframe::App for BoughByteApp {
                 if split_resp.dragged()
                     && let Some(pos) = ctx.pointer_latest_pos()
                 {
-                    let frac = ((pos.x - avail_rect.left()) / total_w).clamp(0.28, 0.78);
-                    self.settings.split_fraction = frac;
+                    let new_left = (pos.x - avail_rect.left()).clamp(320.0, max_left_w);
+                    let new_right = (total_w - splitter_w - new_left).max(280.0);
+                    self.settings.right_panel_width = Some(new_right.round());
+                    self.settings.split_fraction = (new_left / total_w).clamp(0.28, 0.78);
+                    splitter_changed = true;
                 }
                 if split_resp.drag_stopped() {
-                    self.settings.save();
+                    splitter_changed = true;
                 }
 
                 let split_col = if split_resp.dragged() {
@@ -1699,6 +2277,7 @@ impl eframe::App for BoughByteApp {
                         self.settings.display_mode,
                         self.settings.unit,
                         self.settings.visible_columns,
+                        &mut self.settings.column_widths,
                         &self.filter_text,
                         dt,
                         is_scanning,
@@ -1767,7 +2346,7 @@ impl eframe::App for BoughByteApp {
                                     },
                                 );
                                 if t_resp.clicked() {
-                                    self.right_tab = tab;
+                                    right_tab_clicked = Some(tab);
                                 }
                             }
 
@@ -1811,6 +2390,7 @@ impl eframe::App for BoughByteApp {
                     .rect_filled(tab_line, CornerRadius::ZERO, palette.border_subtle);
 
                 if let Some(ref tree) = self.tree {
+                    let charts_partial = tree.stats.is_partial || is_scanning;
                     match self.right_tab {
                         RightTab::Treemap => {
                             treemap_action = self.treemap.show(
@@ -1827,6 +2407,7 @@ impl eframe::App for BoughByteApp {
                             show_extensions_tab(
                                 &mut right_ui,
                                 &tree.analytics,
+                                charts_partial,
                                 &palette,
                                 self.settings.display_mode,
                                 self.settings.unit,
@@ -1836,6 +2417,7 @@ impl eframe::App for BoughByteApp {
                             charts_action = show_top_files_tab(
                                 &mut right_ui,
                                 &tree.analytics,
+                                charts_partial,
                                 &palette,
                                 self.settings.unit,
                             );
@@ -1844,6 +2426,7 @@ impl eframe::App for BoughByteApp {
                             show_file_ages_tab(
                                 &mut right_ui,
                                 &tree.analytics,
+                                charts_partial,
                                 &palette,
                                 self.settings.display_mode,
                                 self.settings.unit,
@@ -1853,9 +2436,19 @@ impl eframe::App for BoughByteApp {
                 }
             });
 
+        if splitter_changed {
+            self.mark_settings_dirty();
+        }
+        if let Some(tab) = right_tab_clicked
+            && self.right_tab != tab
+        {
+            self.right_tab = tab;
+            self.settings.right_tab = tab;
+            self.save_settings_now();
+        }
         if hide_right_panel_clicked {
             self.settings.show_right_panel = false;
-            self.settings.save();
+            self.save_settings_now();
         }
 
         // Dispatch Tree / Treemap / Charts Actions
@@ -1874,21 +2467,35 @@ impl eframe::App for BoughByteApp {
             }
             TreeAction::DrillDownTreemap(id) => {
                 self.treemap.set_root(id);
-                self.right_tab = RightTab::Treemap;
+                if self.right_tab != RightTab::Treemap {
+                    self.right_tab = RightTab::Treemap;
+                    self.settings.right_tab = RightTab::Treemap;
+                    self.save_settings_now();
+                }
             }
             TreeAction::OpenInExplorer(id) => self.open_node_in_explorer(id),
             TreeAction::ShowNativeContextMenu(id) => self.open_native_context_menu(id),
-            TreeAction::RescanAllDisks => self.start_scan_all_disks(),
+            TreeAction::RescanAllDisks => self.start_scan_all_disks_internal(true),
             TreeAction::ExpandAll => {
                 if let Some(ref tree) = self.tree {
                     self.tree_view.expand_to_level(tree, usize::MAX);
                 }
             }
             TreeAction::SortChanged(col, dir) => {
+                self.settings.sort_column = col;
+                self.settings.sort_dir = dir;
+                self.save_settings_now();
                 if let Some(ref mut tree) = self.tree {
                     tree.sort_children(col, dir);
                     self.tree_view.mark_dirty();
                 }
+            }
+            TreeAction::ColumnWidthsChanged | TreeAction::ColumnWidthsDragStopped => {
+                self.mark_settings_dirty();
+            }
+            TreeAction::ColumnWidthsReset => {
+                self.save_settings_now();
+                self.show_toast("Column widths reset to defaults.", false);
             }
         }
 
@@ -1957,6 +2564,11 @@ impl eframe::App for BoughByteApp {
             || self.toast.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(60));
+        } else if let Some(deadline) = self.pending_settings_save_at {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(20));
+            ctx.request_repaint_after(wait);
         }
     }
 }
@@ -2062,10 +2674,22 @@ mod tests {
         assert!(def.explorer_context_menu);
         assert!(def.show_right_panel);
         assert_eq!(def.visible_columns, VisibleColumns::default());
+        assert_eq!(def.column_widths, ColumnWidths::default());
+        assert_eq!(def.right_panel_width, None);
+        assert_eq!(def.right_tab, RightTab::Treemap);
+        assert_eq!(def.sort_column, SortColumn::Allocated);
+        assert_eq!(def.sort_dir, SortDir::Desc);
+        assert_eq!(def.window_size, None);
+        assert_eq!(def.clamped_window_size(), AppSettings::DEFAULT_WINDOW_SIZE);
+        assert!((def.ui_zoom - 1.0).abs() < 1e-6);
+        assert!(def.enable_scan_cache);
+        assert_eq!(def.last_scan_target, None);
 
-        // Simulate loading a v0.1.0 settings.json lacking all v0.2.0 fields
-        let legacy_json = r#"{"theme":"Light","group_files":false}"#;
-        let upgraded: AppSettings = serde_json::from_str(legacy_json).expect("legacy json parses");
+        // Simulate loading a v0.1.0 / v0.2.1 settings.json lacking all v0.2.2/v0.3.0 fields
+        let legacy_json = r#"{"theme":"Light","group_files":false,"split_fraction":0.62}"#;
+        let upgraded: AppSettings = serde_json::from_str::<AppSettings>(legacy_json)
+            .expect("legacy json parses")
+            .sanitized();
         assert_eq!(upgraded.theme, ThemeMode::Light);
         assert!(!upgraded.group_files);
         assert!(upgraded.explorer_context_menu);
@@ -2073,6 +2697,80 @@ mod tests {
         assert!(!upgraded.always_run_as_admin);
         assert!(upgraded.visible_columns.size);
         assert!(upgraded.visible_columns.modified);
+        assert_eq!(upgraded.column_widths, ColumnWidths::default());
+        assert_eq!(upgraded.right_panel_width, None);
+        assert_eq!(upgraded.right_tab, RightTab::Treemap);
+        assert_eq!(upgraded.sort_column, SortColumn::Allocated);
+        assert_eq!(upgraded.sort_dir, SortDir::Desc);
+        assert_eq!(upgraded.window_size, None);
+        assert!((upgraded.ui_zoom - 1.0).abs() < 1e-6);
+        assert!(upgraded.enable_scan_cache);
+        assert_eq!(upgraded.last_scan_target, None);
+
+        // Full v0.3.0 round-trip + window size & zoom clamping
+        let custom = AppSettings {
+            column_widths: ColumnWidths {
+                size: 112.0,
+                modified: 180.0,
+                ..ColumnWidths::default()
+            },
+            right_panel_width: Some(480.0),
+            right_tab: RightTab::Extensions,
+            sort_column: SortColumn::Files,
+            sort_dir: SortDir::Asc,
+            window_size: Some([1600.0, 960.0]),
+            ui_zoom: 1.30,
+            enable_scan_cache: false,
+            last_scan_target: Some("all_disks".to_string()),
+            ..AppSettings::default()
+        };
+
+        let json = serde_json::to_string_pretty(&custom).expect("serialize settings");
+        let loaded: AppSettings = serde_json::from_str::<AppSettings>(&json)
+            .expect("deserialize settings")
+            .sanitized();
+        assert_eq!(loaded.column_widths.size, 112.0);
+        assert_eq!(loaded.column_widths.modified, 180.0);
+        assert_eq!(loaded.right_panel_width, Some(480.0));
+        assert_eq!(loaded.right_tab, RightTab::Extensions);
+        assert_eq!(loaded.sort_column, SortColumn::Files);
+        assert_eq!(loaded.sort_dir, SortDir::Asc);
+        assert_eq!(loaded.window_size, Some([1600.0, 960.0]));
+        assert_eq!(loaded.clamped_window_size(), [1600.0, 960.0]);
+        assert!((loaded.ui_zoom - 1.30).abs() < 1e-6);
+        assert!(!loaded.enable_scan_cache);
+        assert_eq!(loaded.last_scan_target.as_deref(), Some("all_disks"));
+
+        // Clamping extreme window sizes & UI zoom
+        assert_eq!(AppSettings::clamp_ui_zoom(0.10), AppSettings::MIN_UI_ZOOM);
+        assert_eq!(AppSettings::clamp_ui_zoom(5.00), AppSettings::MAX_UI_ZOOM);
+        assert_eq!(AppSettings::clamp_ui_zoom(f32::NAN), 1.0);
+        assert_eq!(
+            CacheStatus::UpToDateUsn { elapsed_ms: 3 }
+                .badge_label()
+                .as_deref(),
+            Some("Up to date • USN (3 ms)")
+        );
+        assert_eq!(
+            CacheStatus::SyncedUsn {
+                changed_dirs: 2,
+                elapsed_ms: 14
+            }
+            .badge_label()
+            .as_deref(),
+            Some("Synced 2 folders • USN (14 ms)")
+        );
+
+        let tiny = AppSettings {
+            window_size: Some([200.0, 100.0]),
+            ..AppSettings::default()
+        };
+        assert_eq!(tiny.clamped_window_size(), AppSettings::MIN_WINDOW_SIZE);
+        let huge = AppSettings {
+            window_size: Some([9999.0, 9999.0]),
+            ..AppSettings::default()
+        };
+        assert_eq!(huge.clamped_window_size(), AppSettings::MAX_WINDOW_SIZE);
     }
 
     #[test]
