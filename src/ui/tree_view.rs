@@ -190,6 +190,15 @@ pub struct TreePathState {
     pub expanded: Vec<Vec<String>>,
     pub expanded_file_groups: Vec<Vec<String>>,
     pub selected: Option<Vec<String>>,
+    pub selected_nodes: Vec<Vec<String>>,
+}
+
+/// Summary of the current multi-selection (deduplicated so parent + child never double-count).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SelectionSummary {
+    pub count: usize,
+    pub allocated: u64,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +208,9 @@ pub enum TreeAction {
     OpenInExplorer(NodeId),
     DrillDownTreemap(NodeId),
     ShowNativeContextMenu(NodeId),
+    NativeContextMenuMulti(Vec<NodeId>),
+    CopyPaths(Vec<NodeId>),
+    DeleteNodes(Vec<NodeId>),
     RescanAllDisks,
     ExpandAll,
     SortChanged(SortColumn, SortDir),
@@ -251,6 +263,8 @@ pub struct TreeViewState {
     pub expanded: HashSet<NodeId>,
     pub expanded_file_groups: HashSet<NodeId>,
     pub selected: Option<NodeId>,
+    pub selected_nodes: HashSet<NodeId>,
+    selection_anchor: Option<usize>,
     pub sort_col: SortColumn,
     pub sort_dir: SortDir,
     pub group_files: bool,
@@ -271,6 +285,8 @@ impl Default for TreeViewState {
             expanded: HashSet::new(),
             expanded_file_groups: HashSet::new(),
             selected: None,
+            selected_nodes: HashSet::new(),
+            selection_anchor: None,
             sort_col: SortColumn::Allocated,
             sort_dir: SortDir::Desc,
             group_files: true,
@@ -293,6 +309,9 @@ impl TreeViewState {
         self.expanded_file_groups.clear();
         self.expanded.insert(tree.root);
         self.selected = Some(tree.root);
+        self.selected_nodes.clear();
+        self.selected_nodes.insert(tree.root);
+        self.selection_anchor = Some(0);
         self.dirty = true;
         self.scroll_to_row = Some(0);
         if self.rows.len() > 2_000 {
@@ -309,6 +328,245 @@ impl TreeViewState {
         }
         self.anim_active = false;
         self.settle_elapsed = 0.0;
+    }
+
+    pub fn set_single_selection(&mut self, id: NodeId, row_idx: Option<usize>) {
+        self.selected_nodes.clear();
+        self.selected_nodes.insert(id);
+        self.selected = Some(id);
+        self.selection_anchor = row_idx.or_else(|| self.row_index_of(id));
+    }
+
+    pub fn row_index_of(&self, id: NodeId) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|r| r.kind == FlatRowKind::Node(id))
+    }
+
+    /// Returns all currently selected real (non-virtual) nodes in visual flat-row order,
+    /// followed by any selected nodes that are currently inside collapsed subtrees.
+    pub fn ordered_selected_nodes(&self, tree: &ScanTree) -> Vec<NodeId> {
+        if self.selected_nodes.is_empty() {
+            if let Some(sel) = self.selected
+                && tree.get(sel).is_some()
+                && !tree.is_virtual_node(sel)
+            {
+                return vec![sel];
+            }
+            return Vec::new();
+        }
+
+        let mut seen: HashSet<NodeId> = HashSet::with_capacity(self.selected_nodes.len());
+        let mut out: Vec<NodeId> = Vec::with_capacity(self.selected_nodes.len());
+
+        for row in &self.rows {
+            if let FlatRowKind::Node(id) = row.kind
+                && self.selected_nodes.contains(&id)
+                && tree.get(id).is_some()
+                && !tree.is_virtual_node(id)
+                && seen.insert(id)
+            {
+                out.push(id);
+            }
+        }
+
+        let mut hidden: Vec<NodeId> = self
+            .selected_nodes
+            .iter()
+            .copied()
+            .filter(|&id| {
+                !seen.contains(&id) && tree.get(id).is_some() && !tree.is_virtual_node(id)
+            })
+            .collect();
+        hidden.sort_unstable();
+        out.extend(hidden);
+        out
+    }
+
+    /// Windows Explorer-style mouse row selection (Plain Click, Ctrl+Click, Shift+Click, Ctrl+Shift+Click).
+    pub fn handle_row_click(
+        &mut self,
+        tree: &ScanTree,
+        row_idx: usize,
+        id: NodeId,
+        ctrl: bool,
+        shift: bool,
+    ) -> TreeAction {
+        if shift {
+            let anchor = self
+                .selection_anchor
+                .filter(|&a| a < self.rows.len())
+                .or_else(|| self.selected.and_then(|s| self.row_index_of(s)))
+                .unwrap_or(row_idx);
+            // Keep anchor fixed across consecutive Shift+Clicks (exact Explorer behavior).
+            self.selection_anchor = Some(anchor);
+
+            if !ctrl {
+                self.selected_nodes.clear();
+            } else {
+                self.selected_nodes
+                    .retain(|&nid| !tree.is_virtual_node(nid));
+            }
+
+            if !self.rows.is_empty() {
+                let start = anchor.min(row_idx);
+                let end = anchor.max(row_idx).min(self.rows.len() - 1);
+                for row in &self.rows[start..=end] {
+                    if let FlatRowKind::Node(nid) = row.kind
+                        && !tree.is_virtual_node(nid)
+                    {
+                        self.selected_nodes.insert(nid);
+                    }
+                }
+            }
+
+            if !tree.is_virtual_node(id) || self.selected.is_none() {
+                self.selected = Some(id);
+            }
+            return self.selected.map_or(TreeAction::None, TreeAction::Select);
+        }
+
+        if ctrl {
+            if tree.is_virtual_node(id) {
+                self.set_single_selection(id, Some(row_idx));
+                return TreeAction::Select(id);
+            }
+            if self.selected_nodes.contains(&id) {
+                self.selected_nodes.remove(&id);
+                if self.selected == Some(id) {
+                    // Pick nearest remaining selected row in flat_rows, or any remaining node, or None.
+                    let next_sel = self
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, r)| match r.kind {
+                            FlatRowKind::Node(nid) if self.selected_nodes.contains(&nid) => {
+                                Some((i.abs_diff(row_idx), nid))
+                            }
+                            _ => None,
+                        })
+                        .min_by_key(|&(dist, _)| dist)
+                        .map(|(_, nid)| nid)
+                        .or_else(|| self.selected_nodes.iter().copied().next());
+                    self.selected = next_sel;
+                }
+            } else {
+                self.selected_nodes
+                    .retain(|&nid| !tree.is_virtual_node(nid));
+                self.selected_nodes.insert(id);
+                self.selected = Some(id);
+                self.selection_anchor = Some(row_idx);
+            }
+            return self.selected.map_or(TreeAction::None, TreeAction::Select);
+        }
+
+        // Plain click
+        self.set_single_selection(id, Some(row_idx));
+        TreeAction::Select(id)
+    }
+
+    /// Selects all visible real (non-virtual, non-`[N Files]`) rows in `self.rows`.
+    pub fn select_all_visible(&mut self, tree: &ScanTree) {
+        self.selected_nodes.clear();
+        let mut first_real: Option<(usize, NodeId)> = None;
+        for (idx, row) in self.rows.iter().enumerate() {
+            if let FlatRowKind::Node(id) = row.kind
+                && !tree.is_virtual_node(id)
+            {
+                self.selected_nodes.insert(id);
+                if first_real.is_none() {
+                    first_real = Some((idx, id));
+                }
+            }
+        }
+        if let Some((first_idx, first_id)) = first_real {
+            if !self
+                .selected
+                .is_some_and(|s| self.selected_nodes.contains(&s))
+            {
+                self.selected = Some(first_id);
+            }
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(first_idx);
+            }
+        }
+    }
+
+    /// Collapses multi-selection back to the focused row (or clears if none).
+    pub fn collapse_multi_selection(&mut self) {
+        if self.selected_nodes.len() > 1 {
+            if let Some(sel) = self.selected
+                && self.selected_nodes.contains(&sel)
+            {
+                let anchor = self.row_index_of(sel);
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(sel);
+                self.selection_anchor = anchor;
+            } else {
+                self.selected_nodes.clear();
+                self.selected = None;
+                self.selection_anchor = None;
+            }
+        }
+    }
+
+    /// Moves focus up/down by one selectable row; when `shift` is held, extends/shrinks
+    /// the contiguous selection range from `selection_anchor` while keeping the anchor fixed.
+    pub fn step_vertical_selection(
+        &mut self,
+        tree: &ScanTree,
+        down: bool,
+        shift: bool,
+    ) -> TreeAction {
+        if self.rows.is_empty() {
+            return TreeAction::None;
+        }
+        let current_idx = self.selected.and_then(|sel| self.row_index_of(sel));
+
+        let target = if down {
+            let start = match current_idx {
+                Some(i) if i + 1 < self.rows.len() => i + 1,
+                None => 0,
+                Some(i) => i,
+            };
+            self.find_nearest_selectable_down(tree, start, shift)
+        } else {
+            let start = match current_idx {
+                Some(i) if i > 0 => i - 1,
+                _ => 0,
+            };
+            self.find_nearest_selectable_up(tree, start, shift)
+        };
+
+        let Some((target_idx, nid)) = target else {
+            return TreeAction::None;
+        };
+
+        if shift {
+            let anchor = self
+                .selection_anchor
+                .filter(|&a| a < self.rows.len())
+                .or(current_idx)
+                .unwrap_or(target_idx);
+            self.selection_anchor = Some(anchor);
+            self.selected_nodes.clear();
+            let start = anchor.min(target_idx);
+            let end = anchor.max(target_idx).min(self.rows.len() - 1);
+            for row in &self.rows[start..=end] {
+                if let FlatRowKind::Node(row_id) = row.kind
+                    && !tree.is_virtual_node(row_id)
+                {
+                    self.selected_nodes.insert(row_id);
+                }
+            }
+            self.selected = Some(nid);
+            self.scroll_to_row = Some(target_idx);
+        } else {
+            self.set_single_selection(nid, Some(target_idx));
+            self.scroll_to_row = Some(target_idx);
+        }
+
+        TreeAction::Select(nid)
     }
 
     pub fn is_animating(&self) -> bool {
@@ -332,12 +590,18 @@ impl TreeViewState {
                 .filter_map(|&id| rel_path_segments(tree, id))
                 .collect(),
             selected: self.selected.and_then(|id| rel_path_segments(tree, id)),
+            selected_nodes: self
+                .selected_nodes
+                .iter()
+                .filter_map(|&id| rel_path_segments(tree, id))
+                .collect(),
         }
     }
 
     pub fn restore_path_state(&mut self, tree: &ScanTree, state: &TreePathState) {
         self.expanded.clear();
         self.expanded_file_groups.clear();
+        self.selected_nodes.clear();
 
         for segs in &state.expanded {
             if let Some(id) = find_node_by_rel_path(tree, segs) {
@@ -354,11 +618,23 @@ impl TreeViewState {
             }
         }
 
+        for segs in &state.selected_nodes {
+            if let Some(id) = find_node_by_rel_path(tree, segs) {
+                self.selected_nodes.insert(id);
+            }
+        }
+
         self.selected = state
             .selected
             .as_deref()
             .and_then(|segs| find_node_by_rel_path(tree, segs))
+            .or_else(|| self.selected_nodes.iter().copied().next())
             .or(Some(tree.root));
+
+        if let Some(sel) = self.selected {
+            self.selected_nodes.insert(sel);
+        }
+        self.selection_anchor = None;
         self.dirty = true;
     }
 
@@ -445,6 +721,8 @@ impl TreeViewState {
                 self.expanded_file_groups.insert(aid);
             }
         }
+        self.selected_nodes.clear();
+        self.selected_nodes.insert(target);
         self.selected = Some(target);
         self.dirty = true;
         self.ensure_flattened(tree, filter_text, display_mode);
@@ -453,6 +731,7 @@ impl TreeViewState {
             .iter()
             .position(|r| r.kind == FlatRowKind::Node(target))
         {
+            self.selection_anchor = Some(idx);
             self.scroll_to_row = Some(idx);
         }
     }
@@ -467,12 +746,21 @@ impl TreeViewState {
         {
             return;
         }
+        // Remember the NodeId of the current selection anchor so we can update its flat index cleanly.
+        let prev_anchor_node = self
+            .selection_anchor
+            .and_then(|idx| self.rows.get(idx))
+            .and_then(|r| match r.kind {
+                FlatRowKind::Node(id) => Some(id),
+                FlatRowKind::VirtualFilesGroup { .. } => None,
+            });
         self.dirty = false;
         self.last_filter = filter_text.to_string();
         self.last_display_mode = display_mode;
         self.rows.clear();
 
         if tree.nodes.is_empty() {
+            self.selection_anchor = None;
             return;
         }
 
@@ -708,6 +996,11 @@ impl TreeViewState {
                 }
             }
         }
+
+        // Update `selection_anchor` cleanly to the rebuilt row index.
+        self.selection_anchor = prev_anchor_node
+            .and_then(|id| self.row_index_of(id))
+            .or_else(|| self.selected.and_then(|id| self.row_index_of(id)));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -724,6 +1017,7 @@ impl TreeViewState {
         filter_text: &str,
         dt: f32,
         is_scanning: bool,
+        allow_keyboard: bool,
     ) -> TreeAction {
         self.ensure_flattened(tree, filter_text, display_mode);
 
@@ -741,8 +1035,8 @@ impl TreeViewState {
 
         let mut action = TreeAction::None;
 
-        // Keyboard navigation when no text widget owns keyboard focus.
-        if !ui.ctx().wants_keyboard_input() && !self.rows.is_empty() {
+        // Keyboard navigation & multi-select shortcuts when no modal/text widget owns keyboard focus.
+        if allow_keyboard && !ui.ctx().wants_keyboard_input() && !self.rows.is_empty() {
             let nav_action = self.handle_keyboard(ui, tree);
             if !matches!(nav_action, TreeAction::None) {
                 action = nav_action;
@@ -949,48 +1243,59 @@ impl TreeViewState {
     }
 
     fn handle_keyboard(&mut self, ui: &Ui, tree: &ScanTree) -> TreeAction {
-        let (up, down, left, right, enter) = ui.input(|i| {
+        let (up, down, left, right, enter, esc, delete, select_all, copy, shift) = ui.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
             (
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::ArrowLeft),
                 i.key_pressed(egui::Key::ArrowRight),
                 i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Delete),
+                ctrl && !shift && i.key_pressed(egui::Key::A),
+                ctrl && !shift && i.key_pressed(egui::Key::C),
+                shift,
             )
         });
+
+        if select_all {
+            self.select_all_visible(tree);
+            return TreeAction::None;
+        }
+
+        if copy {
+            let ids = self.ordered_selected_nodes(tree);
+            if !ids.is_empty() {
+                return TreeAction::CopyPaths(ids);
+            }
+            return TreeAction::None;
+        }
+
+        if delete {
+            let ids = self.ordered_selected_nodes(tree);
+            if !ids.is_empty() {
+                return TreeAction::DeleteNodes(ids);
+            }
+            return TreeAction::None;
+        }
+
+        if esc {
+            self.collapse_multi_selection();
+            return TreeAction::None;
+        }
 
         if !(up || down || left || right || enter) {
             return TreeAction::None;
         }
 
-        let current_idx = self.selected.and_then(|sel| {
-            self.rows
-                .iter()
-                .position(|r| r.kind == FlatRowKind::Node(sel))
-        });
-
         if up {
-            let next_idx = match current_idx {
-                Some(i) if i > 0 => i - 1,
-                _ => 0,
-            };
-            if let Some(nid) = self.find_nearest_node_up(next_idx) {
-                self.selected = Some(nid);
-                self.scroll_to_row = Some(next_idx);
-                return TreeAction::Select(nid);
-            }
+            return self.step_vertical_selection(tree, false, shift);
         } else if down {
-            let next_idx = match current_idx {
-                Some(i) if i + 1 < self.rows.len() => i + 1,
-                None => 0,
-                Some(i) => i,
-            };
-            if let Some(nid) = self.find_nearest_node_down(next_idx) {
-                self.selected = Some(nid);
-                self.scroll_to_row = Some(next_idx);
-                return TreeAction::Select(nid);
-            }
+            return self.step_vertical_selection(tree, true, shift);
         } else if let Some(sel) = self.selected {
+            let current_idx = self.row_index_of(sel);
             if right {
                 if tree
                     .get(sel)
@@ -1000,9 +1305,11 @@ impl TreeViewState {
                         self.expanded.insert(sel);
                         self.dirty = true;
                     } else if let Some(idx) = current_idx
-                        && let Some(nid) = self.find_nearest_node_down(idx + 1)
+                        && let Some((next_idx, nid)) =
+                            self.find_nearest_selectable_down(tree, idx + 1, false)
                     {
-                        self.selected = Some(nid);
+                        self.set_single_selection(nid, Some(next_idx));
+                        self.scroll_to_row = Some(next_idx);
                         return TreeAction::Select(nid);
                     }
                 }
@@ -1010,12 +1317,9 @@ impl TreeViewState {
                 if self.expanded.remove(&sel) {
                     self.dirty = true;
                 } else if let Some(parent) = tree.get(sel).and_then(|n| n.parent) {
-                    self.selected = Some(parent);
-                    if let Some(pidx) = self
-                        .rows
-                        .iter()
-                        .position(|r| r.kind == FlatRowKind::Node(parent))
-                    {
+                    let pidx = self.row_index_of(parent);
+                    self.set_single_selection(parent, pidx);
+                    if let Some(pidx) = pidx {
                         self.scroll_to_row = Some(pidx);
                     }
                     return TreeAction::Select(parent);
@@ -1032,19 +1336,33 @@ impl TreeViewState {
         TreeAction::None
     }
 
-    fn find_nearest_node_up(&self, start: usize) -> Option<NodeId> {
+    fn find_nearest_selectable_up(
+        &self,
+        tree: &ScanTree,
+        start: usize,
+        skip_virtual: bool,
+    ) -> Option<(usize, NodeId)> {
         for idx in (0..=start.min(self.rows.len().saturating_sub(1))).rev() {
-            if let FlatRowKind::Node(id) = self.rows[idx].kind {
-                return Some(id);
+            if let FlatRowKind::Node(id) = self.rows[idx].kind
+                && (!skip_virtual || !tree.is_virtual_node(id))
+            {
+                return Some((idx, id));
             }
         }
         None
     }
 
-    fn find_nearest_node_down(&self, start: usize) -> Option<NodeId> {
-        for row in self.rows.iter().skip(start) {
-            if let FlatRowKind::Node(id) = row.kind {
-                return Some(id);
+    fn find_nearest_selectable_down(
+        &self,
+        tree: &ScanTree,
+        start: usize,
+        skip_virtual: bool,
+    ) -> Option<(usize, NodeId)> {
+        for (idx, row) in self.rows.iter().enumerate().skip(start) {
+            if let FlatRowKind::Node(id) = row.kind
+                && (!skip_virtual || !tree.is_virtual_node(id))
+            {
+                return Some((idx, id));
             }
         }
         None
@@ -1325,21 +1643,38 @@ impl TreeViewState {
         let (row_rect, resp) =
             ui.allocate_exact_size(Vec2::new(cols.total_width, ROW_HEIGHT), Sense::click());
 
-        let is_selected = match row.kind {
+        let is_in_selection = match row.kind {
+            FlatRowKind::Node(id) => self.selected_nodes.contains(&id) || self.selected == Some(id),
+            FlatRowKind::VirtualFilesGroup { .. } => false,
+        };
+        let is_focused = match row.kind {
             FlatRowKind::Node(id) => self.selected == Some(id),
             FlatRowKind::VirtualFilesGroup { .. } => false,
         };
 
         let painter = ui.painter();
 
-        // Row background (alternating subtle zebra, hover, selection)
-        if is_selected {
+        // Row background (alternating subtle zebra, hover, multi-selection + focus outline)
+        if is_in_selection {
             painter.rect_filled(row_rect, CornerRadius::ZERO, palette.bg_row_selected);
+            let bar_col = if is_focused {
+                palette.accent
+            } else {
+                palette.accent.gamma_multiply(0.82)
+            };
             painter.rect_filled(
                 Rect::from_min_size(row_rect.min, Vec2::new(2.5, ROW_HEIGHT)),
                 CornerRadius::ZERO,
-                palette.accent,
+                bar_col,
             );
+            if is_focused && self.selected_nodes.len() > 1 {
+                painter.rect_stroke(
+                    row_rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.65)),
+                    StrokeKind::Inside,
+                );
+            }
         } else if resp.hovered() {
             painter.rect_filled(row_rect, CornerRadius::ZERO, palette.bg_row_hover);
         } else if row_idx % 2 == 1 {
@@ -1417,15 +1752,16 @@ impl TreeViewState {
                     draw_file_icon(painter, icon_rect, fcol, palette.bg_panel);
                 }
 
-                let text_col = if is_selected && palette.mode == crate::ui::theme::ThemeMode::Dark {
-                    Color32::WHITE
-                } else if node.is_cloud_offline {
-                    palette.text_cloud
-                } else if node.is_compressed {
-                    palette.text_compressed
-                } else {
-                    palette.text_primary
-                };
+                let text_col =
+                    if is_in_selection && palette.mode == crate::ui::theme::ThemeMode::Dark {
+                        Color32::WHITE
+                    } else if node.is_cloud_offline {
+                        palette.text_cloud
+                    } else if node.is_compressed {
+                        palette.text_compressed
+                    } else {
+                        palette.text_primary
+                    };
 
                 let shaped_name = shape_for_display(&node.name);
                 let display_name = if node.is_reparse {
@@ -1643,7 +1979,7 @@ impl TreeViewState {
         } else if resp.double_clicked() {
             match row.kind {
                 FlatRowKind::Node(id) => {
-                    self.selected = Some(id);
+                    self.set_single_selection(id, Some(row_idx));
                     if tree.nodes[id].is_dir {
                         *toggle_expand_dir = Some(id);
                         action = TreeAction::DrillDownTreemap(id);
@@ -1656,10 +1992,11 @@ impl TreeViewState {
                 }
             }
         } else if resp.clicked() {
+            let (ctrl, shift) =
+                ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
             match row.kind {
                 FlatRowKind::Node(id) => {
-                    self.selected = Some(id);
-                    action = TreeAction::Select(id);
+                    action = self.handle_row_click(tree, row_idx, id, ctrl, shift);
                 }
                 FlatRowKind::VirtualFilesGroup { parent_id, .. } => {
                     *toggle_expand_group = Some(parent_id);
@@ -1670,6 +2007,7 @@ impl TreeViewState {
         // Right-Click Context Menu:
         // - Virtual "This PC" root gets a clean minimal egui menu (never sent to Win32 Shell).
         // - Real filesystem files/folders (including drives inside All Disks) open the real native Windows Explorer menu!
+        //   When right-clicking a row that is already part of a multi-selection, preserve the selection and open multi-item menu.
         // - Virtual `[N Files]` group rows open a lightweight egui menu.
         match row.kind {
             FlatRowKind::Node(id) if tree.is_virtual_node(id) => {
@@ -1687,8 +2025,19 @@ impl TreeViewState {
             }
             FlatRowKind::Node(id) => {
                 if resp.secondary_clicked() {
-                    self.selected = Some(id);
-                    action = TreeAction::ShowNativeContextMenu(id);
+                    if self.selected_nodes.contains(&id) && self.selected_nodes.len() > 1 {
+                        self.selected = Some(id);
+                        let ids = self.ordered_selected_nodes(tree);
+                        if ids.len() > 1 {
+                            action = TreeAction::NativeContextMenuMulti(ids);
+                        } else {
+                            self.set_single_selection(id, Some(row_idx));
+                            action = TreeAction::ShowNativeContextMenu(id);
+                        }
+                    } else {
+                        self.set_single_selection(id, Some(row_idx));
+                        action = TreeAction::ShowNativeContextMenu(id);
+                    }
                 }
             }
             FlatRowKind::VirtualFilesGroup { parent_id, .. } => {
@@ -2135,6 +2484,57 @@ fn compute_row_baseline_delta(
             let base = baseline_nodes.get(&group_key).copied().unwrap_or(0);
             (allocated as i128 - base as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
         }
+    }
+}
+
+/// Returns the non-overlapping subset of `selected` (skipping virtual nodes and any node whose
+/// strict ancestor is also in `selected`) so sizes and deletions never double-count parent + child.
+pub fn non_overlapping_selected_nodes(tree: &ScanTree, selected: &HashSet<NodeId>) -> Vec<NodeId> {
+    let mut out = Vec::with_capacity(selected.len());
+    for &id in selected {
+        let Some(node) = tree.get(id) else {
+            continue;
+        };
+        if tree.is_virtual_node(id) {
+            continue;
+        }
+        let mut cur = node.parent;
+        let mut has_selected_ancestor = false;
+        let mut guard = 0usize;
+        while let Some(pid) = cur {
+            if guard > 1024 {
+                break;
+            }
+            guard += 1;
+            if selected.contains(&pid) && !tree.is_virtual_node(pid) {
+                has_selected_ancestor = true;
+                break;
+            }
+            cur = tree.get(pid).and_then(|n| n.parent);
+        }
+        if !has_selected_ancestor {
+            out.push(id);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Computes non-overlapping selection count, total allocated bytes, and total logical size.
+pub fn compute_selection_summary(tree: &ScanTree, selected: &HashSet<NodeId>) -> SelectionSummary {
+    let top = non_overlapping_selected_nodes(tree, selected);
+    let mut allocated = 0u64;
+    let mut size = 0u64;
+    for id in &top {
+        if let Some(n) = tree.get(*id) {
+            allocated = allocated.saturating_add(n.allocated);
+            size = size.saturating_add(n.size);
+        }
+    }
+    SelectionSummary {
+        count: top.len(),
+        allocated,
+        size,
     }
 }
 
@@ -2592,5 +2992,119 @@ mod tests {
         assert_eq!(m_final.folder_count, 0);
         assert!((m_final.pct - 1.0).abs() < 1e-4);
         assert!(!view.is_animating());
+    }
+
+    #[test]
+    fn multi_select_shift_ctrl_keyboard_and_non_double_counting_summary() {
+        let mut tree = ScanTree::new(PathBuf::from(r"C:\Root"), ScanStats::default());
+        let dir_a = tree.add_node(0, make_dir("Alpha"));
+        let a_f1 = tree.add_node(dir_a, make_file("a1.bin", 1_000));
+        let a_f2 = tree.add_node(dir_a, make_file("a2.bin", 2_000));
+        let dir_b = tree.add_node(0, make_dir("Beta"));
+        let _b_f1 = tree.add_node(dir_b, make_file("b1.bin", 4_000));
+        let dir_c = tree.add_node(0, make_dir("Gamma"));
+        let _c_f1 = tree.add_node(dir_c, make_file("c1.bin", 8_000));
+        let dir_d = tree.add_node(0, make_dir("Delta"));
+        let _d_f1 = tree.add_node(dir_d, make_file("d1.bin", 16_000));
+        tree.recompute_aggregates();
+        tree.sort_children(SortColumn::Name, SortDir::Asc);
+
+        let mut view = TreeViewState {
+            sort_col: SortColumn::Name,
+            sort_dir: SortDir::Asc,
+            group_files: true,
+            ..Default::default()
+        };
+        view.reset_for_tree(&tree);
+        view.expanded.insert(dir_a);
+        view.expanded_file_groups.insert(dir_a);
+        view.dirty = true;
+        view.ensure_flattened(&tree, "", DisplayMode::Allocated);
+
+        // Visual flat rows:
+        // 0: Root, 1: Alpha, 2: [2 Files] (virtual), 3: a1.bin, 4: a2.bin, 5: Beta, 6: Delta, 7: Gamma
+        let idx_a = view.row_index_of(dir_a).unwrap();
+        let idx_a1 = view.row_index_of(a_f1).unwrap();
+        let idx_a2 = view.row_index_of(a_f2).unwrap();
+        let idx_b = view.row_index_of(dir_b).unwrap();
+        let idx_d = view.row_index_of(dir_d).unwrap();
+        let idx_c = view.row_index_of(dir_c).unwrap();
+        assert!(
+            idx_a < idx_a1 && idx_a1 < idx_a2 && idx_a2 < idx_b && idx_b < idx_d && idx_d < idx_c
+        );
+
+        // 1) Plain click on Alpha sets single selection and anchor
+        view.handle_row_click(&tree, idx_a, dir_a, false, false);
+        assert_eq!(view.selected, Some(dir_a));
+        assert_eq!(view.selected_nodes.len(), 1);
+        assert!(view.selected_nodes.contains(&dir_a));
+        assert_eq!(view.selection_anchor, Some(idx_a));
+
+        // 2) Shift+Click on Beta selects contiguous real rows (skipping virtual [2 Files]) while keeping anchor fixed!
+        view.handle_row_click(&tree, idx_b, dir_b, false, true);
+        assert_eq!(view.selected, Some(dir_b));
+        assert_eq!(view.selection_anchor, Some(idx_a));
+        assert_eq!(
+            view.selected_nodes,
+            HashSet::from([dir_a, a_f1, a_f2, dir_b])
+        );
+
+        // Non-double-counting summary: Alpha (3,000) + a1 (1,000) + a2 (2,000) + Beta (4,000)
+        // Must count only Alpha + Beta = 2 non-overlapping items, 7,000 bytes!
+        let summary = compute_selection_summary(&tree, &view.selected_nodes);
+        assert_eq!(summary.count, 2);
+        assert_eq!(summary.allocated, 7_000);
+        assert_eq!(summary.size, 7_000);
+
+        // 3) Ctrl+Click toggles Gamma on, then toggles Beta off
+        view.handle_row_click(&tree, idx_c, dir_c, true, false);
+        assert!(view.selected_nodes.contains(&dir_c));
+        assert_eq!(view.selected, Some(dir_c));
+        assert_eq!(view.selection_anchor, Some(idx_c));
+
+        view.handle_row_click(&tree, idx_b, dir_b, true, false);
+        assert!(!view.selected_nodes.contains(&dir_b));
+        assert!(view.selected_nodes.contains(&dir_c));
+
+        // 4) Ctrl+Shift+Click unions range from anchor (Gamma) to Delta into existing selection!
+        view.handle_row_click(&tree, idx_d, dir_d, true, true);
+        assert!(view.selected_nodes.contains(&dir_a));
+        assert!(view.selected_nodes.contains(&dir_c));
+        assert!(view.selected_nodes.contains(&dir_d));
+        assert!(!view.selected_nodes.contains(&dir_b));
+
+        // 5) Shift+ArrowDown / Shift+ArrowUp extends & shrinks from fixed anchor
+        view.handle_row_click(&tree, idx_b, dir_b, false, false);
+        assert_eq!(view.selection_anchor, Some(idx_b));
+        view.step_vertical_selection(&tree, true, true); // -> Delta
+        assert_eq!(view.selected, Some(dir_d));
+        assert_eq!(view.selected_nodes, HashSet::from([dir_b, dir_d]));
+        assert_eq!(view.selection_anchor, Some(idx_b));
+        view.step_vertical_selection(&tree, true, true); // -> Gamma
+        assert_eq!(view.selected, Some(dir_c));
+        assert_eq!(view.selected_nodes, HashSet::from([dir_b, dir_d, dir_c]));
+        view.step_vertical_selection(&tree, false, true); // shrink back to Delta
+        assert_eq!(view.selected, Some(dir_d));
+        assert_eq!(view.selected_nodes, HashSet::from([dir_b, dir_d]));
+
+        // 6) Ctrl+A selects all visible real (non-[N Files]) rows
+        view.select_all_visible(&tree);
+        assert_eq!(
+            view.selected_nodes,
+            HashSet::from([0, dir_a, a_f1, a_f2, dir_b, dir_d, dir_c])
+        );
+
+        // 7) Escape collapses multi-selection back to focused row
+        view.collapse_multi_selection();
+        assert_eq!(view.selected, Some(dir_d));
+        assert_eq!(view.selected_nodes, HashSet::from([dir_d]));
+
+        // 8) Multi-selection path preservation across snapshot re-indexing
+        view.handle_row_click(&tree, idx_b, dir_b, true, false);
+        let captured = view.capture_path_state(&tree);
+        let mut view2 = TreeViewState::default();
+        view2.restore_path_state(&tree, &captured);
+        assert_eq!(view2.selected_nodes, HashSet::from([dir_d, dir_b]));
+        assert_eq!(view2.selected, Some(dir_b));
     }
 }

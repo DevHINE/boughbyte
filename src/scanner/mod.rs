@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 pub use analytics::compute_analytics;
 pub use context_menu::{
-    BoughByteMenuAction, NativeMenuResult, is_explorer_context_menu_registered,
+    BoughByteMenuAction, MultiMenuResult, NativeMenuResult, is_explorer_context_menu_registered,
     register_explorer_context_menu, set_native_menu_dark_mode, show_native_context_menu,
-    sync_explorer_context_menu, unregister_explorer_context_menu,
+    show_native_context_menu_multi, sync_explorer_context_menu, unregister_explorer_context_menu,
 };
 pub use export::{export_csv, export_json};
 pub use shell::{

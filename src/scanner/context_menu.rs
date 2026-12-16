@@ -25,6 +25,22 @@ pub enum NativeMenuResult {
     Cancelled,
 }
 
+/// Outcome of displaying the native Windows Explorer shell context menu for multiple items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultiMenuResult {
+    /// User chose "Copy N Paths".
+    CopyAllPaths,
+    /// User chose "Move N items to Recycle Bin" from the cross-folder menu.
+    DeleteAllToRecycleBin,
+    /// User invoked a native Windows Shell verb on all selected items (Delete, Copy, Cut, 7-Zip, Properties, etc.).
+    ShellCommandInvoked {
+        /// Paths from the selection that no longer exist on disk after the shell command completed.
+        removed_paths: Vec<PathBuf>,
+    },
+    /// The menu was dismissed without choosing an item, or the invoked command was cancelled.
+    Cancelled,
+}
+
 /// Label displayed in Windows Explorer's right-click context menu.
 pub(crate) const EXPLORER_MENU_LABEL: &str = "Scan with BoughByte";
 
@@ -288,6 +304,8 @@ mod imp {
     const CMD_RESCAN_FOLDER: u32 = 0x7001;
     const CMD_FOCUS_TREEMAP: u32 = 0x7002;
     const CMD_COPY_FULL_PATH: u32 = 0x7003;
+    const CMD_MULTI_DELETE: u32 = 0x7004;
+    const CMD_MULTI_OPEN_PARENT: u32 = 0x7005;
 
     const HELPER_CLASS_NAME: PCWSTR = w!("BoughByteNativeContextMenuHost");
 
@@ -456,15 +474,34 @@ mod imp {
             .map_err(|e| format!("Failed to insert context menu separator: {e}"))
     }
 
-    pub fn show_native_context_menu(path: &Path, is_dir: bool) -> Result<NativeMenuResult, String> {
-        let target_path = if path.is_absolute() {
+    fn normalize_absolute_shell_path(path: &Path) -> PathBuf {
+        if path.is_absolute() {
             normalize_shell_path(path)
         } else {
             let joined = std::env::current_dir()
                 .map(|cwd| cwd.join(path))
                 .unwrap_or_else(|_| path.to_path_buf());
             normalize_shell_path(&joined)
-        };
+        }
+    }
+
+    fn shared_parent_folder(paths: &[PathBuf]) -> Option<PathBuf> {
+        let first_parent = paths
+            .first()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())?;
+        let first_str = first_parent.to_string_lossy();
+        for path in &paths[1..] {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+            if !parent.to_string_lossy().eq_ignore_ascii_case(&first_str) {
+                return None;
+            }
+        }
+        Some(first_parent.to_path_buf())
+    }
+
+    pub fn show_native_context_menu(path: &Path, is_dir: bool) -> Result<NativeMenuResult, String> {
+        let target_path = normalize_absolute_shell_path(path);
 
         // Always execute COM/Shell popup tracking on a dedicated STA thread so it never
         // conflicts with eframe's UI thread or an already-initialized COM apartment.
@@ -478,12 +515,39 @@ mod imp {
             .map_err(|_| "Context menu thread panicked unexpectedly".to_string())?
     }
 
+    pub fn show_native_context_menu_multi(paths: &[PathBuf]) -> Result<MultiMenuResult, String> {
+        if paths.is_empty() {
+            return Ok(MultiMenuResult::Cancelled);
+        }
+        let target_paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| normalize_absolute_shell_path(p))
+            .collect();
+
+        let handle = std::thread::Builder::new()
+            .name("boughbyte-ctx-menu-multi".to_string())
+            .spawn(move || show_native_context_menu_multi_sta(&target_paths))
+            .map_err(|e| format!("Failed to spawn multi context menu STA thread: {e}"))?;
+
+        handle
+            .join()
+            .map_err(|_| "Multi context menu thread panicked unexpectedly".to_string())?
+    }
+
     struct PopulatedMenu {
         context_menu: IContextMenu,
         cm2: Option<IContextMenu2>,
         cm3: Option<IContextMenu3>,
         hmenu: MenuGuard,
         _pidl_guard: PidlGuard,
+    }
+
+    struct PopulatedMultiMenu {
+        context_menu: IContextMenu,
+        cm2: Option<IContextMenu2>,
+        cm3: Option<IContextMenu3>,
+        hmenu: MenuGuard,
+        _pidl_guards: Vec<PidlGuard>,
     }
 
     fn current_process_foreground_hwnd() -> HWND {
@@ -572,6 +636,247 @@ mod imp {
             hmenu: menu_guard,
             _pidl_guard: pidl_guard,
         })
+    }
+
+    fn populate_native_menu_multi(
+        helper_hwnd: HWND,
+        paths: &[PathBuf],
+    ) -> Result<PopulatedMultiMenu, String> {
+        if paths.is_empty() {
+            return Err("No paths supplied for multi-item context menu".to_string());
+        }
+
+        let mut pidl_guards: Vec<PidlGuard> = Vec::with_capacity(paths.len());
+        let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+        let mut parent_folder: Option<IShellFolder> = None;
+
+        for path in paths {
+            let wide_path = to_wide_null(path.as_os_str());
+            let mut full_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            unsafe {
+                SHParseDisplayName(PCWSTR(wide_path.as_ptr()), None, &mut full_pidl, 0, None)
+            }
+            .map_err(|e| {
+                format!(
+                    "Failed to resolve Windows shell item for '{}': {e}",
+                    path.display()
+                )
+            })?;
+            pidl_guards.push(PidlGuard(full_pidl));
+
+            // `child_pidl` points inside `full_pidl` (kept alive by `pidl_guards`).
+            let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            let folder: IShellFolder = unsafe { SHBindToParent(full_pidl, Some(&mut child_pidl)) }
+                .map_err(|e| format!("Failed to bind parent shell folder: {e}"))?;
+            if child_pidl.is_null() {
+                return Err("SHBindToParent returned a null child PIDL".to_string());
+            }
+            if parent_folder.is_none() {
+                parent_folder = Some(folder);
+            }
+            child_pidls.push(child_pidl as *const ITEMIDLIST);
+        }
+
+        let parent_folder =
+            parent_folder.ok_or_else(|| "Failed to resolve parent shell folder".to_string())?;
+        let context_menu: IContextMenu =
+            unsafe { parent_folder.GetUIObjectOf(helper_hwnd, &child_pidls, None) }
+                .map_err(|e| format!("Failed to query multi-item IContextMenu: {e}"))?;
+
+        let cm2 = context_menu.cast::<IContextMenu2>().ok();
+        let cm3 = context_menu.cast::<IContextMenu3>().ok();
+
+        let hmenu = unsafe { CreatePopupMenu() }
+            .map_err(|e| format!("Failed to create Win32 popup menu: {e}"))?;
+        let menu_guard = MenuGuard(hmenu);
+
+        unsafe {
+            context_menu.QueryContextMenu(
+                hmenu,
+                0,
+                CMD_ID_FIRST,
+                CMD_ID_LAST,
+                CMF_NORMAL | CMF_EXPLORE,
+            )
+        }
+        .map_err(|e| format!("QueryContextMenu failed for multi-selection: {e}"))?;
+
+        let copy_label = if paths.len() == 1 {
+            "Copy Full Path".to_string()
+        } else {
+            format!("Copy {} Paths", paths.len())
+        };
+        insert_menu_string(hmenu, 0, CMD_COPY_FULL_PATH, &copy_label)?;
+        insert_menu_separator(hmenu, 1)?;
+
+        Ok(PopulatedMultiMenu {
+            context_menu,
+            cm2,
+            cm3,
+            hmenu: menu_guard,
+            _pidl_guards: pidl_guards,
+        })
+    }
+
+    fn show_native_context_menu_multi_sta(paths: &[PathBuf]) -> Result<MultiMenuResult, String> {
+        let _ole = OleGuard::init()?;
+
+        let dark_mode = NATIVE_MENU_DARK_MODE.load(Ordering::SeqCst);
+        apply_app_menu_theme(dark_mode);
+
+        let hmodule = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("Failed to obtain module handle: {e}"))?;
+        let hinstance = HINSTANCE::from(hmodule);
+        ensure_helper_window_class(hinstance)?;
+
+        let owner_hwnd = current_process_foreground_hwnd();
+
+        let helper_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                HELPER_CLASS_NAME,
+                w!("BoughByte Context Menu"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                HWND::default(),
+                HMENU::default(),
+                hinstance,
+                None,
+            )
+        }
+        .map_err(|e| format!("Failed to create context menu helper window: {e}"))?;
+        let _window_guard = WindowGuard(helper_hwnd);
+
+        apply_window_menu_theme(helper_hwnd, dark_mode);
+
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt) }
+            .map_err(|e| format!("Failed to get cursor position: {e}"))?;
+
+        let flags = (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN).0;
+
+        // Same parent folder -> real native Windows Explorer multi-item IContextMenu!
+        if let Some(parent_dir) = shared_parent_folder(paths) {
+            let populated = populate_native_menu_multi(helper_hwnd, paths)?;
+            let hmenu = populated.hmenu.0;
+
+            let handler_state = MenuHandlerState {
+                cm2: populated.cm2,
+                cm3: populated.cm3,
+            };
+            unsafe {
+                SetWindowLongPtrW(
+                    helper_hwnd,
+                    GWLP_USERDATA,
+                    (&handler_state as *const MenuHandlerState) as isize,
+                );
+            }
+            let user_data_guard = WindowUserDataGuard(helper_hwnd);
+
+            let _ = unsafe { SetForegroundWindow(helper_hwnd) };
+            let selected_raw =
+                unsafe { TrackPopupMenuEx(hmenu, flags, pt.x, pt.y, helper_hwnd, None) };
+            let _ = unsafe { PostMessageW(helper_hwnd, WM_NULL, WPARAM(0), LPARAM(0)) };
+
+            drop(user_data_guard);
+            drop(handler_state);
+
+            let selected_id = selected_raw.0 as u32;
+            return match selected_id {
+                0 => Ok(MultiMenuResult::Cancelled),
+                CMD_COPY_FULL_PATH => Ok(MultiMenuResult::CopyAllPaths),
+                id if (CMD_ID_FIRST..=CMD_ID_LAST).contains(&id) => {
+                    let offset = (id - CMD_ID_FIRST) as usize;
+                    let parent_dir_w = if parent_dir.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(to_wide_null(parent_dir.as_os_str()))
+                    };
+                    let parent_dir_a = {
+                        let s = parent_dir.to_string_lossy();
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(s.bytes().chain(std::iter::once(0)).collect::<Vec<u8>>())
+                        }
+                    };
+
+                    let ici = CMINVOKECOMMANDINFOEX {
+                        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                        fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                        hwnd: owner_hwnd,
+                        lpVerb: PCSTR(offset as *const u8),
+                        lpVerbW: PCWSTR(offset as *const u16),
+                        lpDirectory: parent_dir_a
+                            .as_ref()
+                            .map_or(PCSTR::null(), |v| PCSTR(v.as_ptr())),
+                        lpDirectoryW: parent_dir_w
+                            .as_ref()
+                            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+                        nShow: SW_SHOWNORMAL.0,
+                        ptInvoke: pt,
+                        ..Default::default()
+                    };
+
+                    match unsafe {
+                        populated.context_menu.InvokeCommand(
+                            (&ici as *const CMINVOKECOMMANDINFOEX).cast::<CMINVOKECOMMANDINFO>(),
+                        )
+                    } {
+                        Ok(()) => {
+                            std::thread::sleep(Duration::from_millis(80));
+                            let removed_paths: Vec<PathBuf> =
+                                paths.iter().filter(|p| !p.exists()).cloned().collect();
+                            Ok(MultiMenuResult::ShellCommandInvoked { removed_paths })
+                        }
+                        Err(err) => {
+                            if err.code() == ERROR_CANCELLED.to_hresult() {
+                                Ok(MultiMenuResult::Cancelled)
+                            } else {
+                                Err(format!("Shell command invocation failed: {err}"))
+                            }
+                        }
+                    }
+                }
+                _ => Ok(MultiMenuResult::Cancelled),
+            };
+        }
+
+        // Cross-folder selection -> Dark-Mode-themed native Win32 popup menu!
+        let hmenu = unsafe { CreatePopupMenu() }
+            .map_err(|e| format!("Failed to create Win32 cross-folder popup menu: {e}"))?;
+        let menu_guard = MenuGuard(hmenu);
+
+        let n = paths.len();
+        insert_menu_string(
+            hmenu,
+            0,
+            CMD_MULTI_DELETE,
+            &format!("Move {n} items to Recycle Bin"),
+        )?;
+        insert_menu_string(hmenu, 1, CMD_COPY_FULL_PATH, &format!("Copy {n} Paths"))?;
+        insert_menu_separator(hmenu, 2)?;
+        insert_menu_string(hmenu, 3, CMD_MULTI_OPEN_PARENT, "Open Containing Folder")?;
+
+        let _ = unsafe { SetForegroundWindow(helper_hwnd) };
+        let selected_raw = unsafe { TrackPopupMenuEx(hmenu, flags, pt.x, pt.y, helper_hwnd, None) };
+        let _ = unsafe { PostMessageW(helper_hwnd, WM_NULL, WPARAM(0), LPARAM(0)) };
+        drop(menu_guard);
+
+        match selected_raw.0 as u32 {
+            CMD_MULTI_DELETE => Ok(MultiMenuResult::DeleteAllToRecycleBin),
+            CMD_COPY_FULL_PATH => Ok(MultiMenuResult::CopyAllPaths),
+            CMD_MULTI_OPEN_PARENT => {
+                if let Some(first) = paths.first() {
+                    let _ = crate::scanner::shell::open_in_explorer(first);
+                }
+                Ok(MultiMenuResult::Cancelled)
+            }
+            _ => Ok(MultiMenuResult::Cancelled),
+        }
     }
 
     fn show_native_context_menu_sta(path: &Path, is_dir: bool) -> Result<NativeMenuResult, String> {
@@ -950,6 +1255,48 @@ mod imp {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_populate_native_menu_multi_count(paths: &[PathBuf]) -> Result<i32, String> {
+        use windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount;
+
+        let targets: Vec<PathBuf> = paths.iter().map(|p| normalize_shell_path(p)).collect();
+        let handle = std::thread::Builder::new()
+            .name("boughbyte-ctx-multi-test".to_string())
+            .spawn(move || -> Result<i32, String> {
+                let _ole = OleGuard::init()?;
+                let hmodule = unsafe { GetModuleHandleW(None) }
+                    .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+                let hinstance = HINSTANCE::from(hmodule);
+                ensure_helper_window_class(hinstance)?;
+                let helper_hwnd = unsafe {
+                    CreateWindowExW(
+                        WS_EX_TOOLWINDOW,
+                        HELPER_CLASS_NAME,
+                        w!("BoughByte Multi Context Menu Test"),
+                        WS_POPUP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND::default(),
+                        HMENU::default(),
+                        hinstance,
+                        None,
+                    )
+                }
+                .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+                let _window_guard = WindowGuard(helper_hwnd);
+                let populated = populate_native_menu_multi(helper_hwnd, &targets)?;
+                let count = unsafe { GetMenuItemCount(populated.hmenu.0) };
+                Ok(count)
+            })
+            .map_err(|e| format!("spawn failed: {e}"))?;
+
+        handle
+            .join()
+            .map_err(|_| "multi test thread panicked".to_string())?
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_hkcu_roundtrip_isolated() -> Result<(), String> {
         let subkey = format!(r"Software\BoughByteTest_{}", std::process::id());
         struct Cleanup(String);
@@ -1054,6 +1401,10 @@ mod imp {
         Err("Native Windows context menu is only supported on Windows".to_string())
     }
 
+    pub fn show_native_context_menu_multi(_paths: &[PathBuf]) -> Result<MultiMenuResult, String> {
+        Err("Native Windows context menu is only supported on Windows".to_string())
+    }
+
     pub fn register_explorer_context_menu() -> Result<(), String> {
         Err("Windows Explorer context menu integration is only supported on Windows".to_string())
     }
@@ -1078,6 +1429,15 @@ pub fn set_native_menu_dark_mode(dark: bool) {
 /// mouse cursor position, with BoughByte's custom actions cleanly inserted at the top.
 pub fn show_native_context_menu(path: &Path, is_dir: bool) -> Result<NativeMenuResult, String> {
     imp::show_native_context_menu(path, is_dir)
+}
+
+/// Shows the native Windows Explorer right-click shell context menu for multiple `paths`.
+/// - When all items share the same parent folder, binds all child PIDLs into one `IContextMenu`
+///   so Windows Delete, Cut, Copy, 7-Zip, Compress to ZIP, and Properties operate on all N items.
+/// - When items span multiple folders, presents a Dark-Mode-themed native Win32 popup menu with
+///   Recycle Bin deletion, Copy N Paths, and Open Containing Folder.
+pub fn show_native_context_menu_multi(paths: &[PathBuf]) -> Result<MultiMenuResult, String> {
+    imp::show_native_context_menu_multi(paths)
 }
 
 /// Registers "Scan with BoughByte" with the executable's icon in HKCU Windows Explorer menus
@@ -1192,6 +1552,24 @@ mod tests {
         assert!(
             file_count > 2,
             "expected native file menu items plus custom item, got {file_count}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_context_menu_multi_populates_real_shell_items_for_two_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_a = dir.path().join("alpha.txt");
+        let file_b = dir.path().join("beta.txt");
+        std::fs::write(&file_a, b"alpha").expect("write alpha");
+        std::fs::write(&file_b, b"beta").expect("write beta");
+
+        let count = imp::test_populate_native_menu_multi_count(&[file_a, file_b])
+            .expect("populate multi-item context menu");
+        // 1 custom "Copy 2 Paths" + 1 separator + Windows Explorer multi-item shell commands
+        assert!(
+            count > 2,
+            "expected multi-item native menu items plus custom item, got {count}"
         );
     }
 

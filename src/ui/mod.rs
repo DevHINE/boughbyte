@@ -20,8 +20,9 @@ use crate::ui::theme::{
 };
 use crate::ui::toolbar::{ToolbarAction, ToolbarState, show_toolbar};
 use crate::ui::tree_view::{
-    ColumnWidths, TreeAction, TreeViewState, VisibleColumns, files_group_baseline_key,
-    find_node_by_full_path, find_node_by_rel_path, rel_path_segments,
+    ColumnWidths, TreeAction, TreeViewState, VisibleColumns, compute_selection_summary,
+    files_group_baseline_key, find_node_by_full_path, find_node_by_rel_path,
+    non_overlapping_selected_nodes, rel_path_segments,
 };
 use crate::ui::treemap::{TreemapAction, TreemapView};
 use crate::ui::update_banner::{UpdateBannerAction, UpdateBannerState};
@@ -32,8 +33,8 @@ use boughbyte::model::{
 };
 use boughbyte::scanner;
 use boughbyte::scanner::context_menu::{
-    self, BoughByteMenuAction, NativeMenuResult, is_explorer_context_menu_registered,
-    sync_explorer_context_menu,
+    self, BoughByteMenuAction, MultiMenuResult, NativeMenuResult,
+    is_explorer_context_menu_registered, sync_explorer_context_menu,
 };
 use boughbyte::updater::{self, CURRENT_VERSION, UpdateInfo, UpdateStatus};
 use egui::{
@@ -390,6 +391,19 @@ struct NativeMenuReply {
     result: Result<NativeMenuResult, String>,
 }
 
+enum ContextMenuReply {
+    Single(NativeMenuReply),
+    Multi {
+        items: Vec<(NodeId, PathBuf, String)>,
+        result: Result<MultiMenuResult, String>,
+    },
+}
+
+struct PendingDeleteModal {
+    items: Vec<(NodeId, PathBuf, String, u64)>,
+    total_allocated: u64,
+}
+
 enum UpdateEvent {
     CheckDone {
         result: Result<Option<UpdateInfo>, String>,
@@ -570,7 +584,8 @@ pub struct BoughByteApp {
     right_tab: RightTab,
     filter_text: String,
 
-    context_menu_rx: Option<Receiver<NativeMenuReply>>,
+    context_menu_rx: Option<Receiver<ContextMenuReply>>,
+    pending_delete: Option<PendingDeleteModal>,
 
     show_admin_modal: bool,
     admin_modal_remember: bool,
@@ -650,6 +665,7 @@ impl BoughByteApp {
             right_tab: initial_right_tab,
             filter_text: String::new(),
             context_menu_rx: None,
+            pending_delete: None,
             show_admin_modal,
             admin_modal_remember: false,
             feedback_modal: FeedbackModalState::default(),
@@ -1817,7 +1833,7 @@ impl BoughByteApp {
         let Some(node) = tree.get(id) else {
             return;
         };
-        self.tree_view.selected = Some(id);
+        self.tree_view.set_single_selection(id, None);
 
         let path = tree.full_path(id);
         let is_dir = node.is_dir;
@@ -1828,13 +1844,49 @@ impl BoughByteApp {
 
         std::thread::spawn(move || {
             let result = context_menu::show_native_context_menu(&path, is_dir);
-            let _ = tx.send(NativeMenuReply {
+            let _ = tx.send(ContextMenuReply::Single(NativeMenuReply {
                 node_id: id,
                 path,
                 name,
                 is_dir,
                 result,
-            });
+            }));
+        });
+    }
+
+    fn open_native_context_menu_multi(&mut self, ids: &[NodeId]) {
+        if self.context_menu_rx.is_some() {
+            return;
+        }
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        let items: Vec<(NodeId, PathBuf, String)> = ids
+            .iter()
+            .copied()
+            .filter_map(|id| {
+                if tree.is_virtual_node(id) {
+                    return None;
+                }
+                let node = tree.get(id)?;
+                Some((id, tree.full_path(id), node.name.clone()))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        if items.len() == 1 {
+            self.open_native_context_menu(items[0].0);
+            return;
+        }
+
+        let paths: Vec<PathBuf> = items.iter().map(|(_, p, _)| p.clone()).collect();
+        let (tx, rx) = mpsc::channel();
+        self.context_menu_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let result = context_menu::show_native_context_menu_multi(&paths);
+            let _ = tx.send(ContextMenuReply::Multi { items, result });
         });
     }
 
@@ -1845,11 +1897,232 @@ impl BoughByteApp {
         match rx.try_recv() {
             Ok(reply) => {
                 self.context_menu_rx = None;
-                self.handle_native_menu_reply(ctx, reply);
+                match reply {
+                    ContextMenuReply::Single(single) => self.handle_native_menu_reply(ctx, single),
+                    ContextMenuReply::Multi { items, result } => {
+                        self.handle_multi_menu_reply(ctx, items, result);
+                    }
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.context_menu_rx = None;
+            }
+        }
+    }
+
+    fn copy_nodes_paths(&mut self, ctx: &egui::Context, ids: &[NodeId]) {
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        let paths: Vec<String> = ids
+            .iter()
+            .copied()
+            .filter(|&id| tree.get(id).is_some() && !tree.is_virtual_node(id))
+            .map(|id| tree.full_path(id).to_string_lossy().to_string())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let joined = paths.join("\n");
+        ctx.copy_text(joined);
+        if paths.len() == 1 {
+            self.show_toast(format!("Copied: {}", paths[0]), false);
+        } else {
+            self.show_toast(format!("Copied {} paths", paths.len()), false);
+        }
+    }
+
+    fn remove_paths_from_tree(&mut self, targets: &[(Option<NodeId>, PathBuf)]) -> usize {
+        let mut removed_count = 0usize;
+        if let Some(ref mut tree) = self.tree {
+            for (hint_id, path) in targets {
+                let target_id = hint_id
+                    .and_then(|nid| {
+                        tree.get(nid)
+                            .filter(|_| tree.full_path(nid) == *path)
+                            .map(|_| nid)
+                    })
+                    .or_else(|| tree.find_by_path(path))
+                    .or_else(|| find_node_by_full_path(tree, path));
+
+                if let Some(nid) = target_id {
+                    let parent = tree.get(nid).and_then(|n| n.parent);
+                    if tree.remove_node_from_tree(nid) {
+                        self.tree_view.selected_nodes.remove(&nid);
+                        if self.tree_view.selected == Some(nid) {
+                            self.tree_view.selected = self
+                                .tree_view
+                                .selected_nodes
+                                .iter()
+                                .copied()
+                                .next()
+                                .or(parent)
+                                .or(Some(tree.root));
+                        }
+                        if self.treemap.root_id == Some(nid) {
+                            self.treemap.set_root(parent.unwrap_or(tree.root));
+                        }
+                        removed_count += 1;
+                    }
+                }
+            }
+            if removed_count > 0 {
+                if let Some(sel) = self.tree_view.selected {
+                    self.tree_view.selected_nodes.insert(sel);
+                }
+                tree.analytics = scanner::compute_analytics(tree);
+                self.baseline_user_mutated = true;
+                self.tree_gen = self.tree_gen.wrapping_add(1);
+                self.tree_view.mark_dirty();
+                self.treemap.invalidate();
+            }
+        }
+        if removed_count > 0 {
+            self.spawn_async_drives_refresh();
+        }
+        removed_count
+    }
+
+    fn request_delete_nodes(&mut self, ids: &[NodeId]) {
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        let id_set: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let top_ids = non_overlapping_selected_nodes(tree, &id_set);
+
+        let mut items: Vec<(NodeId, PathBuf, String, u64)> = Vec::new();
+        let mut skipped_roots = 0usize;
+        for id in top_ids {
+            let Some(node) = tree.get(id) else {
+                continue;
+            };
+            let path = tree.full_path(id);
+            if is_drive_root_path(&path) {
+                skipped_roots += 1;
+                continue;
+            }
+            items.push((id, path, node.name.clone(), node.allocated));
+        }
+
+        if items.is_empty() {
+            if skipped_roots > 0 {
+                self.show_toast("Cannot delete a drive root.", true);
+            }
+            return;
+        }
+
+        let total_allocated = items
+            .iter()
+            .fold(0u64, |acc, (_, _, _, alloc)| acc.saturating_add(*alloc));
+        self.pending_delete = Some(PendingDeleteModal {
+            items,
+            total_allocated,
+        });
+    }
+
+    fn execute_delete_items(&mut self, items: Vec<(NodeId, PathBuf, String, u64)>) {
+        let total = items.len();
+        let mut deleted_targets: Vec<(Option<NodeId>, PathBuf)> = Vec::new();
+        let mut last_deleted_name = String::new();
+        let mut failed_count = 0usize;
+        let mut last_err = String::new();
+
+        for (nid, path, name, _) in items {
+            match scanner::move_to_recycle_bin(&path) {
+                Ok(()) => {
+                    last_deleted_name = name;
+                    deleted_targets.push((Some(nid), path));
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    last_err = err;
+                }
+            }
+        }
+
+        let deleted_ok = deleted_targets.len();
+        if deleted_ok > 0 {
+            self.remove_paths_from_tree(&deleted_targets);
+        }
+
+        if failed_count == 0 {
+            if deleted_ok == 1 {
+                self.show_toast(
+                    format!("Moved '{}' to Recycle Bin", last_deleted_name),
+                    false,
+                );
+            } else if deleted_ok > 1 {
+                self.show_toast(format!("Moved {} items to Recycle Bin", deleted_ok), false);
+            }
+        } else if deleted_ok > 0 {
+            self.show_toast(
+                format!(
+                    "Moved {} of {} items to Recycle Bin ({} failed)",
+                    deleted_ok, total, failed_count
+                ),
+                true,
+            );
+        } else {
+            self.show_toast(format!("Delete failed: {last_err}"), true);
+        }
+    }
+
+    fn handle_multi_menu_reply(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<(NodeId, PathBuf, String)>,
+        result: Result<MultiMenuResult, String>,
+    ) {
+        match result {
+            Ok(MultiMenuResult::Cancelled) => {}
+            Ok(MultiMenuResult::CopyAllPaths) => {
+                let paths: Vec<String> = items
+                    .iter()
+                    .map(|(_, p, _)| p.to_string_lossy().to_string())
+                    .collect();
+                if !paths.is_empty() {
+                    ctx.copy_text(paths.join("\n"));
+                    if paths.len() == 1 {
+                        self.show_toast(format!("Copied: {}", paths[0]), false);
+                    } else {
+                        self.show_toast(format!("Copied {} paths", paths.len()), false);
+                    }
+                }
+            }
+            Ok(MultiMenuResult::DeleteAllToRecycleBin) => {
+                let ids: Vec<NodeId> = items.iter().map(|(id, _, _)| *id).collect();
+                self.request_delete_nodes(&ids);
+            }
+            Ok(MultiMenuResult::ShellCommandInvoked { removed_paths }) => {
+                if !removed_paths.is_empty() {
+                    let targets: Vec<(Option<NodeId>, PathBuf)> = removed_paths
+                        .iter()
+                        .map(|rp| {
+                            let hint = items
+                                .iter()
+                                .find(|(_, p, _)| {
+                                    p.to_string_lossy()
+                                        .eq_ignore_ascii_case(&rp.to_string_lossy())
+                                })
+                                .map(|(id, _, _)| *id);
+                            (hint, rp.clone())
+                        })
+                        .collect();
+                    let removed = self.remove_paths_from_tree(&targets);
+                    if removed == 1 {
+                        let name = removed_paths[0]
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| removed_paths[0].to_string_lossy().to_string());
+                        self.show_toast(format!("Removed '{name}'"), false);
+                    } else if removed > 1 {
+                        self.show_toast(format!("Removed {removed} items"), false);
+                    }
+                }
+            }
+            Err(err) => {
+                self.show_toast(format!("Context menu error: {err}"), true);
             }
         }
     }
@@ -1903,35 +2176,8 @@ impl BoughByteApp {
                 path_exists_after: false,
             }) => {
                 // Item was deleted or moved by the shell command — remove from tree immediately!
-                let mut removed = false;
-                if let Some(ref mut tree) = self.tree {
-                    // Re-verify node still matches path in case a streaming update re-indexed nodes
-                    let target_id = tree
-                        .get(reply.node_id)
-                        .filter(|_| tree.full_path(reply.node_id) == reply.path)
-                        .map(|_| reply.node_id)
-                        .or_else(|| find_node_by_full_path(tree, &reply.path));
-
-                    if let Some(nid) = target_id {
-                        let parent = tree.get(nid).and_then(|n| n.parent);
-                        if tree.remove_node_from_tree(nid) {
-                            tree.analytics = scanner::compute_analytics(tree);
-                            self.baseline_user_mutated = true;
-                            self.tree_gen = self.tree_gen.wrapping_add(1);
-                            if self.tree_view.selected == Some(nid) {
-                                self.tree_view.selected = parent.or(Some(tree.root));
-                            }
-                            if self.treemap.root_id == Some(nid) {
-                                self.treemap.set_root(parent.unwrap_or(tree.root));
-                            }
-                            self.tree_view.mark_dirty();
-                            self.treemap.invalidate();
-                            removed = true;
-                        }
-                    }
-                }
-                if removed {
-                    self.spawn_async_drives_refresh();
+                let removed = self.remove_paths_from_tree(&[(Some(reply.node_id), reply.path)]);
+                if removed > 0 {
                     self.show_toast(format!("Removed '{}'", reply.name), false);
                 }
             }
@@ -2438,6 +2684,179 @@ impl BoughByteApp {
         }
     }
 
+    fn render_delete_confirmation_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let Some(ref pending) = self.pending_delete else {
+            return;
+        };
+
+        let count = pending.items.len();
+        let total_allocated = pending.total_allocated;
+        let preview_names: Vec<(String, u64)> = pending
+            .items
+            .iter()
+            .take(6)
+            .map(|(_, _, name, alloc)| (name.clone(), *alloc))
+            .collect();
+        let extra_count = count.saturating_sub(preview_names.len());
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("delete_modal_scrim"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let alpha = if palette.mode == ThemeMode::Dark {
+                    155
+                } else {
+                    85
+                };
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(alpha),
+                );
+            });
+
+        let mut confirm = false;
+        let mut cancel = false;
+
+        egui::Area::new(egui::Id::new("delete_confirmation_modal"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, palette.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 10],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if palette.mode == ThemeMode::Dark {
+                            170
+                        } else {
+                            65
+                        }),
+                    })
+                    .inner_margin(Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_width(400.0);
+
+                        let title = if count == 1 {
+                            "Move 1 item to Recycle Bin?".to_string()
+                        } else {
+                            format!("Move {count} items to Recycle Bin?")
+                        };
+                        ui.label(
+                            RichText::new(title)
+                                .strong()
+                                .size(15.5)
+                                .color(palette.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Total allocated size: {}  •  You can restore deleted items from the Windows Recycle Bin.",
+                                format_bytes(total_allocated, self.settings.unit)
+                            ))
+                            .size(12.2)
+                            .color(palette.text_secondary),
+                        );
+                        ui.add_space(12.0);
+
+                        Frame::NONE
+                            .fill(palette.bg_panel)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for (name, alloc) in &preview_names {
+                                    ui.horizontal(|ui| {
+                                        let shaped = shape_for_display(name);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(shaped.as_ref())
+                                                    .size(12.2)
+                                                    .color(palette.text_primary),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format_bytes(
+                                                        *alloc,
+                                                        self.settings.unit,
+                                                    ))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(palette.text_muted),
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                                if extra_count > 0 {
+                                    ui.label(
+                                        RichText::new(format!("... and {extra_count} more"))
+                                            .italics()
+                                            .size(11.5)
+                                            .color(palette.text_muted),
+                                    );
+                                }
+                            });
+
+                        ui.add_space(16.0);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+
+                            let del_btn = egui::Button::new(
+                                RichText::new("Move to Recycle Bin")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(palette.danger)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(152.0, 32.0));
+                            if ui.add(del_btn).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                confirm = true;
+                            }
+
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("Cancel")
+                                    .size(12.5)
+                                    .color(palette.text_secondary),
+                            )
+                            .fill(palette.bg_panel)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(88.0, 32.0));
+                            if ui.add(cancel_btn).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+
+        if confirm {
+            if let Some(modal) = self.pending_delete.take() {
+                self.execute_delete_items(modal.items);
+            }
+        } else if cancel {
+            self.pending_delete = None;
+        }
+    }
+
     fn render_toast(&mut self, ctx: &egui::Context, palette: &Palette) {
         let Some(ref toast) = self.toast else {
             return;
@@ -2514,7 +2933,8 @@ impl eframe::App for BoughByteApp {
             .clone();
 
         // Global keyboard shortcuts: Ctrl+F focuses filter, F5 refreshes scan, Ctrl+/-/0 & Ctrl+Wheel zoom
-        let modal_open = self.show_admin_modal || self.feedback_modal.open;
+        let modal_open =
+            self.show_admin_modal || self.feedback_modal.open || self.pending_delete.is_some();
         let focus_filter =
             !modal_open && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
         let trigger_refresh = !modal_open && ctx.input(|i| i.key_pressed(egui::Key::F5));
@@ -2821,6 +3241,13 @@ impl eframe::App for BoughByteApp {
 
         // Bottom Panel: 4-Segment Status Bar
         let session_diff = self.current_session_diff();
+        let selection_summary = if self.tree_view.selected_nodes.len() > 1 {
+            self.tree
+                .as_ref()
+                .map(|t| compute_selection_summary(t, &self.tree_view.selected_nodes))
+        } else {
+            None
+        };
         let mut status_action = StatusBarAction::None;
         egui::TopBottomPanel::bottom("status_bar")
             .frame(Frame::NONE.fill(palette.bg_toolbar))
@@ -2834,6 +3261,7 @@ impl eframe::App for BoughByteApp {
                     progress_snap.as_ref(),
                     &self.cache_status,
                     session_diff,
+                    selection_summary,
                     self.settings.unit,
                     self.settings.visible_columns.change,
                     self.is_elevated,
@@ -2920,6 +3348,7 @@ impl eframe::App for BoughByteApp {
                             &self.filter_text,
                             dt,
                             tree_streaming,
+                            !modal_open,
                         );
                     }
                     return;
@@ -3027,6 +3456,7 @@ impl eframe::App for BoughByteApp {
                         &self.filter_text,
                         dt,
                         tree_streaming,
+                        !modal_open,
                     );
                 }
 
@@ -3254,6 +3684,9 @@ impl eframe::App for BoughByteApp {
             }
             TreeAction::OpenInExplorer(id) => self.open_node_in_explorer(id),
             TreeAction::ShowNativeContextMenu(id) => self.open_native_context_menu(id),
+            TreeAction::NativeContextMenuMulti(ids) => self.open_native_context_menu_multi(&ids),
+            TreeAction::CopyPaths(ids) => self.copy_nodes_paths(ctx, &ids),
+            TreeAction::DeleteNodes(ids) => self.request_delete_nodes(&ids),
             TreeAction::RescanAllDisks => self.start_scan_all_disks_internal(true),
             TreeAction::ExpandAll => {
                 if let Some(ref tree) = self.tree {
@@ -3321,8 +3754,9 @@ impl eframe::App for BoughByteApp {
             ChartsAction::ShowNativeContextMenu(id) => self.open_native_context_menu(id),
         }
 
-        // Overlays: Startup Admin Modal, Feedback Modal & Toast
+        // Overlays: Startup Admin Modal, Delete Confirmation Modal, Feedback Modal & Toast
         self.render_admin_startup_modal(ctx, &palette);
+        self.render_delete_confirmation_modal(ctx, &palette);
         let feedback_ctx = self.build_feedback_context();
         let feedback_action = self.feedback_modal.show(ctx, &palette, feedback_ctx);
         match feedback_action {

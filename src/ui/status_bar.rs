@@ -1,5 +1,6 @@
 use crate::ui::text::shape_for_display;
 use crate::ui::theme::{Palette, draw_badge, draw_progress_bar, toolbar_divider};
+use crate::ui::tree_view::SelectionSummary;
 use boughbyte::model::{
     ProgressSnapshot, ScanEngineKind, ScanTree, SizeUnit, format_bytes, format_count,
     format_duration_ms,
@@ -156,6 +157,7 @@ pub fn show_status_bar(
     progress: Option<&ProgressSnapshot>,
     cache_status: &CacheStatus,
     session_diff: Option<SessionDiff>,
+    selection_summary: Option<SelectionSummary>,
     size_unit: SizeUnit,
     change_col_visible: bool,
     is_elevated: bool,
@@ -343,7 +345,7 @@ pub fn show_status_bar(
 
             toolbar_divider(&mut left_ui, palette, 14.0);
 
-            // ── Segment 2: Files & Folders + Elapsed + Before/After Diff Pill + Engine Badge ──
+            // ── Segment 2: Files & Folders + Elapsed + Multi-Select Pill + Before/After Diff Pill + Engine Badge ──
             left_ui.label(
                 RichText::new(format!(
                     "{} files  •  {} folders  •  {}",
@@ -354,6 +356,23 @@ pub fn show_status_bar(
                 .size(11.5)
                 .color(palette.text_primary),
             );
+
+            if let Some(sel) = selection_summary.filter(|s| s.count > 0)
+                && left_ui.available_width() >= 90.0
+            {
+                let sel_label = format!(
+                    "{} selected • {}",
+                    format_count(sel.count as u64),
+                    format_bytes(sel.allocated, size_unit),
+                );
+                draw_badge(
+                    &mut left_ui,
+                    &sel_label,
+                    palette.accent_soft,
+                    palette.accent,
+                    Some(palette.accent.gamma_multiply(0.45)),
+                );
+            }
 
             if let Some(diff) = session_diff.filter(|d| d.has_change())
                 && left_ui.available_width() >= 68.0
