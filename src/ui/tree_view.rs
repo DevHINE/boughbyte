@@ -1546,7 +1546,7 @@ impl TreeViewState {
             FlatRowKind::Node(id) if tree.is_virtual_node(id) => {
                 resp.context_menu(|ui| {
                     ui.set_min_width(165.0);
-                    if ui.button("Rescan All Disks").clicked() {
+                    if ui.button("Resync All Disks").clicked() {
                         action = TreeAction::RescanAllDisks;
                         ui.close_menu();
                     }

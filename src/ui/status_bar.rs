@@ -51,7 +51,7 @@ impl CacheStatus {
                     format_count(*changed_dirs as u64)
                 ))
             }
-            CacheStatus::RefreshingInBackground => Some("Cached • Refreshing...".to_string()),
+            CacheStatus::RefreshingInBackground => Some("Cached • Resyncing...".to_string()),
         }
     }
 
@@ -107,7 +107,7 @@ pub fn show_status_bar(
                 }
                 if let Some(snap) = progress {
                     scan_ui.label(
-                        RichText::new("Scanning")
+                        RichText::new("Syncing")
                             .strong()
                             .size(11.5)
                             .color(palette.accent),
@@ -141,7 +141,7 @@ pub fn show_status_bar(
                     }
                 } else {
                     scan_ui.label(
-                        RichText::new("Starting scan...")
+                        RichText::new("Starting sync...")
                             .size(11.5)
                             .color(palette.text_secondary),
                     );
@@ -158,7 +158,7 @@ pub fn show_status_bar(
                 ready_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
                 ready_ui.add(
                     egui::Label::new(
-                        RichText::new("Ready — Select a drive or folder to start scanning.")
+                        RichText::new("Ready — Select a drive or folder to start syncing.")
                             .size(11.5)
                             .color(palette.text_muted),
                     )
@@ -245,7 +245,7 @@ pub fn show_status_bar(
             } else {
                 left_ui.label(
                     RichText::new(format!(
-                        "Scanned {}",
+                        "Synced {}",
                         format_bytes(root.allocated, SizeUnit::Auto)
                     ))
                     .size(11.5)

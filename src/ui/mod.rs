@@ -91,7 +91,6 @@ pub struct AppSettings {
     pub theme: ThemeMode,
     pub unit: SizeUnit,
     pub display_mode: DisplayMode,
-    pub recent_paths: Vec<String>,
     pub auto_check_updates: bool,
     pub group_files: bool,
     pub split_fraction: f32,
@@ -118,7 +117,6 @@ impl Default for AppSettings {
             theme: ThemeMode::Dark,
             unit: SizeUnit::Auto,
             display_mode: DisplayMode::Allocated,
-            recent_paths: Vec::new(),
             auto_check_updates: true,
             group_files: true,
             split_fraction: 0.56,
@@ -141,9 +139,11 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1280.0, 800.0];
-    pub const MIN_WINDOW_SIZE: [f32; 2] = [920.0, 580.0];
+    pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1040.0, 680.0];
+    pub const MIN_WINDOW_SIZE: [f32; 2] = [760.0, 480.0];
     pub const MAX_WINDOW_SIZE: [f32; 2] = [3840.0, 2160.0];
+    pub const DEFAULT_RIGHT_PANEL_WIDTH: f32 = 360.0;
+    pub const MIN_RIGHT_PANEL_WIDTH: f32 = 240.0;
     pub const MIN_UI_ZOOM: f32 = 0.80;
     pub const MAX_UI_ZOOM: f32 = 1.50;
     pub const UI_ZOOM_KEY_STEP: f32 = 0.05;
@@ -183,7 +183,7 @@ impl AppSettings {
         self.right_panel_width = self
             .right_panel_width
             .filter(|w| w.is_finite())
-            .map(|w| w.clamp(280.0, 2400.0));
+            .map(|w| w.clamp(Self::MIN_RIGHT_PANEL_WIDTH, 2400.0));
         self.window_size = self
             .window_size
             .filter(|[w, h]| w.is_finite() && h.is_finite())
@@ -217,16 +217,6 @@ impl AppSettings {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
-    }
-
-    fn push_recent(&mut self, path: &Path) {
-        let s = path.to_string_lossy().to_string();
-        if s.is_empty() {
-            return;
-        }
-        self.recent_paths.retain(|p| !p.eq_ignore_ascii_case(&s));
-        self.recent_paths.insert(0, s);
-        self.recent_paths.truncate(10);
     }
 }
 
@@ -1042,8 +1032,6 @@ impl BoughByteApp {
             }
         }
 
-        let is_virtual = tree.is_virtual_root;
-        let root_path = tree.root_path.clone();
         self.tree = Some(tree);
         self.tree_gen = self.tree_gen.wrapping_add(1);
         self.tree_view.mark_dirty();
@@ -1051,10 +1039,7 @@ impl BoughByteApp {
 
         if is_final {
             self.drives = scanner::list_drives();
-            if !is_virtual {
-                self.settings.push_recent(&root_path);
-                self.save_settings_now();
-            }
+            self.save_settings_now();
         }
     }
 
@@ -1106,13 +1091,7 @@ impl BoughByteApp {
                 SyncOutcome::InstantUpToDate { elapsed_ms } => {
                     self.cache_status = CacheStatus::UpToDateUsn { elapsed_ms };
                     self.drives = scanner::list_drives();
-                    if let Some(ref tree) = self.tree
-                        && !tree.is_virtual_root
-                    {
-                        let rp = tree.root_path.clone();
-                        self.settings.push_recent(&rp);
-                        self.save_settings_now();
-                    }
+                    self.save_settings_now();
                 }
                 SyncOutcome::DeltaPatched {
                     changed_dirs,
@@ -1141,9 +1120,9 @@ impl BoughByteApp {
                 }
                 Err(err) => {
                     if !err.to_ascii_lowercase().contains("cancel") {
-                        self.show_toast(format!("Scan failed: {err}"), true);
+                        self.show_toast(format!("Sync failed: {err}"), true);
                     } else {
-                        self.show_toast("Scan stopped.", false);
+                        self.show_toast("Sync stopped.", false);
                     }
                 }
             }
@@ -1513,7 +1492,7 @@ impl BoughByteApp {
                 let subtitle = if self.is_elevated {
                     "Administrator mode active — Direct NTFS MFT engine ready"
                 } else {
-                    "Select a drive, scan all disks simultaneously, or browse any folder"
+                    "Select a drive, sync all disks simultaneously, or browse any folder"
                 };
                 ui.label(
                     RichText::new(subtitle)
@@ -1549,7 +1528,7 @@ impl BoughByteApp {
 
                         if !self.drives.is_empty() {
                             let all_btn = egui::Button::new(
-                                RichText::new("Scan All Disks (This PC)")
+                                RichText::new("Sync All Disks (This PC)")
                                     .strong()
                                     .size(13.0)
                                     .color(palette.accent_btn_fg),
@@ -1561,7 +1540,7 @@ impl BoughByteApp {
                             if ui
                                 .add(all_btn)
                                 .on_hover_text(
-                                    "Scan every local drive simultaneously into a unified live view",
+                                    "Sync every local drive simultaneously into a unified live view",
                                 )
                                 .clicked()
                             {
@@ -1596,33 +1575,6 @@ impl BoughByteApp {
                         }
                     });
                 });
-
-                if !self.settings.recent_paths.is_empty() {
-                    ui.add_space(24.0);
-                    ui.label(
-                        RichText::new("Recent Scans")
-                            .strong()
-                            .size(12.5)
-                            .color(palette.text_secondary),
-                    );
-                    ui.add_space(6.0);
-                    for recent in &self.settings.recent_paths {
-                        let shaped = shape_for_display(recent);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(shaped.as_ref())
-                                        .size(12.2)
-                                        .color(palette.accent),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            scan_drive = Some(PathBuf::from(recent));
-                        }
-                    }
-                }
             });
         });
 
@@ -2034,11 +1986,9 @@ impl eframe::App for BoughByteApp {
                     drives: &self.drives,
                     current_target: current_target_path,
                     is_all_disks,
-                    recent_paths: &self.settings.recent_paths,
                     is_scanning,
                     progress: progress_snap.as_ref(),
                     is_elevated: self.is_elevated,
-                    display_mode: self.settings.display_mode,
                     size_unit: self.settings.unit,
                     group_files: self.tree_view.group_files,
                     show_right_panel: self.settings.show_right_panel,
@@ -2067,12 +2017,6 @@ impl eframe::App for BoughByteApp {
             ToolbarAction::RefreshScan => self.refresh_current_target(),
             ToolbarAction::StopScan => self.stop_scan(),
             ToolbarAction::RunAsAdmin => self.relaunch_as_admin(),
-            ToolbarAction::SetDisplayMode(m) => {
-                self.settings.display_mode = m;
-                self.save_settings_now();
-                self.tree_view.mark_dirty();
-                self.treemap.invalidate();
-            }
             ToolbarAction::SetSizeUnit(u) => {
                 self.settings.unit = u;
                 self.save_settings_now();
@@ -2283,15 +2227,18 @@ impl eframe::App for BoughByteApp {
                 // Resizable Split View (Left Directory Tree | Vertical Splitter | Right Analysis Panel)
                 let total_w = avail_rect.width().max(400.0);
                 let splitter_w = 5.0;
-                let max_left_w = (total_w - splitter_w - 280.0).max(320.0);
-                let left_w = if let Some(saved_right_w) = self.settings.right_panel_width {
-                    let clamped_right =
-                        saved_right_w.clamp(280.0, (total_w - splitter_w - 320.0).max(280.0));
-                    (total_w - splitter_w - clamped_right).clamp(320.0, max_left_w)
-                } else {
-                    ((total_w - splitter_w) * self.settings.split_fraction).clamp(320.0, max_left_w)
-                };
-                let right_w = (total_w - splitter_w - left_w).max(200.0);
+                let avail_split_w = (total_w - splitter_w).max(320.0);
+                let min_right_w = AppSettings::MIN_RIGHT_PANEL_WIDTH;
+                let max_right_w = (avail_split_w * 0.65).max(min_right_w);
+                let desired_right_w = self
+                    .settings
+                    .right_panel_width
+                    .unwrap_or(AppSettings::DEFAULT_RIGHT_PANEL_WIDTH);
+                let right_w = desired_right_w.clamp(min_right_w, max_right_w);
+                let min_left_w = (avail_split_w - max_right_w).max(240.0);
+                let max_left_w = (avail_split_w - min_right_w).max(min_left_w);
+                let left_w = (avail_split_w - right_w).clamp(min_left_w, max_left_w);
+                let right_w = (avail_split_w - left_w).max(200.0);
 
                 let left_rect =
                     Rect::from_min_size(avail_rect.min, Vec2::new(left_w, avail_rect.height()));
@@ -2313,8 +2260,8 @@ impl eframe::App for BoughByteApp {
                 if split_resp.dragged()
                     && let Some(pos) = ctx.pointer_latest_pos()
                 {
-                    let new_left = (pos.x - avail_rect.left()).clamp(320.0, max_left_w);
-                    let new_right = (total_w - splitter_w - new_left).max(280.0);
+                    let new_left = (pos.x - avail_rect.left()).clamp(min_left_w, max_left_w);
+                    let new_right = (avail_split_w - new_left).clamp(min_right_w, max_right_w);
                     self.settings.right_panel_width = Some(new_right.round());
                     self.settings.split_fraction = (new_left / total_w).clamp(0.28, 0.78);
                     splitter_changed = true;
@@ -2718,7 +2665,7 @@ impl eframe::App for BoughByteApp {
 }
 
 fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
-    let size = Vec2::new(248.0, 94.0);
+    let size = Vec2::new(248.0, 102.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if resp.hovered() {
         palette.bg_row_hover
@@ -2746,7 +2693,7 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
     };
 
     ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.top() + 21.0),
+        Pos2::new(rect.left() + 14.0, rect.top() + 20.0),
         egui::Align2::LEFT_CENTER,
         title,
         egui::FontId::proportional(13.5),
@@ -2755,7 +2702,7 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
 
     if !drive.fs_name.is_empty() {
         ui.painter().text(
-            Pos2::new(rect.right() - 14.0, rect.top() + 21.0),
+            Pos2::new(rect.right() - 14.0, rect.top() + 20.0),
             egui::Align2::RIGHT_CENTER,
             &drive.fs_name,
             egui::FontId::monospace(11.0),
@@ -2765,8 +2712,8 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
 
     let frac = drive.used_fraction();
     let bar_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 14.0, rect.top() + 43.0),
-        Pos2::new(rect.right() - 14.0, rect.top() + 51.0),
+        Pos2::new(rect.left() + 14.0, rect.top() + 40.0),
+        Pos2::new(rect.right() - 14.0, rect.top() + 48.0),
     );
     let bar_col = if frac > 0.9 {
         palette.danger
@@ -2785,7 +2732,7 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
     );
 
     ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.bottom() - 18.0),
+        Pos2::new(rect.left() + 14.0, rect.top() + 66.0),
         egui::Align2::LEFT_CENTER,
         format!(
             "{} free of {}",
@@ -2796,14 +2743,26 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
         palette.text_secondary,
     );
     ui.painter().text(
-        Pos2::new(rect.right() - 14.0, rect.bottom() - 18.0),
+        Pos2::new(rect.right() - 14.0, rect.top() + 66.0),
         egui::Align2::RIGHT_CENTER,
         format!("{:.0}%", frac * 100.0),
         egui::FontId::monospace(11.5),
         palette.accent,
     );
 
-    resp.clicked()
+    ui.painter().text(
+        Pos2::new(rect.left() + 14.0, rect.bottom() - 15.0),
+        egui::Align2::LEFT_CENTER,
+        "Click to sync",
+        egui::FontId::proportional(11.0),
+        if resp.hovered() {
+            palette.accent
+        } else {
+            palette.text_muted
+        },
+    );
+
+    resp.on_hover_text("Click to sync").clicked()
 }
 
 #[cfg(test)]
@@ -2824,13 +2783,16 @@ mod tests {
         assert_eq!(def.sort_column, SortColumn::Allocated);
         assert_eq!(def.sort_dir, SortDir::Desc);
         assert_eq!(def.window_size, None);
-        assert_eq!(def.clamped_window_size(), AppSettings::DEFAULT_WINDOW_SIZE);
+        assert_eq!(AppSettings::DEFAULT_WINDOW_SIZE, [1040.0, 680.0]);
+        assert_eq!(AppSettings::MIN_WINDOW_SIZE, [760.0, 480.0]);
+        assert_eq!(AppSettings::DEFAULT_RIGHT_PANEL_WIDTH, 360.0);
+        assert_eq!(def.clamped_window_size(), [1040.0, 680.0]);
         assert!((def.ui_zoom - 1.0).abs() < 1e-6);
         assert!(def.enable_scan_cache);
         assert_eq!(def.last_scan_target, None);
 
-        // Simulate loading a v0.1.0 / v0.2.1 settings.json lacking all v0.2.2/v0.3.0 fields
-        let legacy_json = r#"{"theme":"Light","group_files":false,"split_fraction":0.62}"#;
+        // Simulate loading a v0.1.0 / v0.3.1 settings.json containing legacy `recent_paths` and lacking newer fields
+        let legacy_json = r#"{"theme":"Light","group_files":false,"split_fraction":0.62,"recent_paths":["C:\\Users","D:\\Games"]}"#;
         let upgraded: AppSettings = serde_json::from_str::<AppSettings>(legacy_json)
             .expect("legacy json parses")
             .sanitized();

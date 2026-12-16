@@ -5,9 +5,7 @@ use crate::ui::theme::{
 };
 use crate::ui::tree_view::VisibleColumns;
 use crate::ui::{AppSettings, RightTab};
-use boughbyte::model::{
-    DisplayMode, DriveInfo, ProgressSnapshot, SizeUnit, format_bytes, format_count,
-};
+use boughbyte::model::{DriveInfo, ProgressSnapshot, SizeUnit, format_bytes, format_count};
 use boughbyte::updater::UpdateStatus;
 use egui::{
     Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
@@ -24,7 +22,6 @@ pub enum ToolbarAction {
     RefreshScan,
     StopScan,
     RunAsAdmin,
-    SetDisplayMode(DisplayMode),
     SetSizeUnit(SizeUnit),
     ExpandToLevel(usize), // 0 = Collapse All, usize::MAX = Expand All
     ToggleGroupFiles,
@@ -50,11 +47,9 @@ pub struct ToolbarState<'a> {
     pub drives: &'a [DriveInfo],
     pub current_target: Option<&'a Path>,
     pub is_all_disks: bool,
-    pub recent_paths: &'a [String],
     pub is_scanning: bool,
     pub progress: Option<&'a ProgressSnapshot>,
     pub is_elevated: bool,
-    pub display_mode: DisplayMode,
     pub size_unit: SizeUnit,
     pub group_files: bool,
     pub show_right_panel: bool,
@@ -159,14 +154,9 @@ pub fn show_toolbar(
             } else {
                 0.0
             };
-            let recent_w = if !state.recent_paths.is_empty() {
-                58.0 + sp
-            } else {
-                0.0
-            };
             let scan_btn_w = if state.is_scanning { 56.0 } else { 66.0 };
             let fixed_left_w =
-                brand_w + sp + 7.0 + sp + all_disks_w + 74.0 + sp + recent_w + 7.0 + sp + scan_btn_w;
+                brand_w + sp + 7.0 + sp + all_disks_w + 74.0 + sp + 7.0 + sp + scan_btn_w;
             let (inline_count, show_drive_overflow) = compute_drive_chip_layout(
                 left_w,
                 fixed_left_w,
@@ -264,40 +254,15 @@ pub fn show_toolbar(
             .min_size(Vec2::new(0.0, 26.0));
             if left_ui
                 .add(browse_btn)
-                .on_hover_text("Choose any folder or network path to analyze")
+                .on_hover_text("Choose any folder or network path to sync")
                 .clicked()
             {
                 action = ToolbarAction::BrowseFolder;
             }
 
-            // Recent paths dropdown
-            if !state.recent_paths.is_empty() {
-                left_ui.menu_button(
-                    RichText::new("Recent")
-                        .size(12.0)
-                        .color(palette.text_secondary),
-                    |ui| {
-                        ui.set_min_width(260.0);
-                        for path_str in state.recent_paths {
-                            let display = truncate_middle(path_str, 48);
-                            let shaped_display = shape_for_display(&display);
-                            let shaped_full = shape_for_display(path_str);
-                            if ui
-                                .button(shaped_display.as_ref())
-                                .on_hover_text(shaped_full.as_ref())
-                                .clicked()
-                            {
-                                action = ToolbarAction::StartScan(PathBuf::from(path_str));
-                                ui.close_menu();
-                            }
-                        }
-                    },
-                );
-            }
-
             toolbar_divider(&mut left_ui, palette, 22.0);
 
-            // Refresh / Scan / Stop + optional live streaming telemetry when room permits
+            // Sync / Resync / Stop + optional live streaming telemetry when room permits
             if state.is_scanning {
                 let stop_btn = egui::Button::new(
                     RichText::new("Stop")
@@ -311,7 +276,7 @@ pub fn show_toolbar(
                 .min_size(Vec2::new(56.0, 26.0));
                 if left_ui
                     .add(stop_btn)
-                    .on_hover_text("Stop the active scan")
+                    .on_hover_text("Stop the active sync")
                     .clicked()
                 {
                     action = ToolbarAction::StopScan;
@@ -337,7 +302,7 @@ pub fn show_toolbar(
                     );
                 }
             } else {
-                let label = if state.has_tree { "Refresh" } else { "Scan" };
+                let label = if state.has_tree { "Resync" } else { "Sync" };
                 let enabled = state.current_target.is_some() || state.is_all_disks;
                 let scan_btn = egui::Button::new(
                     RichText::new(label)
@@ -363,7 +328,7 @@ pub fn show_toolbar(
                 .min_size(Vec2::new(66.0, 26.0));
                 if left_ui
                     .add_enabled(enabled, scan_btn)
-                    .on_hover_text("Rescan current target (F5)")
+                    .on_hover_text("Resync from disk (F5)")
                     .clicked()
                 {
                     action = ToolbarAction::RefreshScan;
@@ -518,69 +483,25 @@ pub fn show_toolbar(
 
     draw_hairline(ui, palette.border_subtle);
 
-    // Row 2: Compact Controls Strip (strictly disjoint clipped left controls + right Search/Filter)
+    // Row 2: Minimal Path + Search/Filter Strip (strictly disjoint clipped left path + right search)
     Frame::NONE
         .fill(palette.bg_subbar)
-        .inner_margin(Margin::symmetric(12, 5))
+        .inner_margin(Margin::symmetric(12, 4))
         .show(ui, |ui| {
             let avail_w = ui.available_width().max(1.0);
-            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::hover());
+            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 24.0), Sense::hover());
 
             let search_w = compute_search_box_width(avail_w);
             let (left_rect, right_rect) = split_disjoint_row(row_rect, search_w, 12.0);
 
-            // ── Left Cluster: Mode pills + Export + truncated Current Path ──
+            // ── Left Cluster: Crisp truncated Current Path ──
             let mut left_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(left_rect)
                     .layout(Layout::left_to_right(Align::Center)),
             );
             left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-            left_ui.spacing_mut().item_spacing.x = 6.0;
 
-            // Quick Mode segmented pill bar
-            Frame::NONE
-                .fill(palette.bg_canvas)
-                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::same(2))
-                .show(&mut left_ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for mode in DisplayMode::ALL {
-                            let active = mode == state.display_mode;
-                            if mode_pill_btn(ui, mode.label(), active, palette) {
-                                action = ToolbarAction::SetDisplayMode(mode);
-                            }
-                        }
-                    });
-                });
-
-            toolbar_divider(&mut left_ui, palette, 18.0);
-
-            // Export menu
-            left_ui.add_enabled_ui(state.has_tree, |ui| {
-                ui.menu_button(
-                    RichText::new("Export").size(12.0).color(if state.has_tree {
-                        palette.text_secondary
-                    } else {
-                        palette.text_muted
-                    }),
-                    |ui| {
-                        ui.set_min_width(160.0);
-                        if ui.button("Export as CSV...").clicked() {
-                            action = ToolbarAction::ExportCsv;
-                            ui.close_menu();
-                        }
-                        if ui.button("Export as JSON...").clicked() {
-                            action = ToolbarAction::ExportJson;
-                            ui.close_menu();
-                        }
-                    },
-                );
-            });
-
-            // Subtle current path indicator in remaining left space (only if >= 80px remains)
             let target_display: Option<String> = if state.is_all_disks {
                 Some(format!("This PC ({} Drives)", state.drives.len()))
             } else {
@@ -590,9 +511,8 @@ pub fn show_toolbar(
             };
             if let Some(target_str) = target_display {
                 let remaining_w = left_ui.available_width();
-                if remaining_w >= 80.0 {
-                    toolbar_divider(&mut left_ui, palette, 18.0);
-                    let max_chars = ((remaining_w - 16.0) / 6.2).clamp(12.0, 72.0) as usize;
+                if remaining_w >= 60.0 {
+                    let max_chars = ((remaining_w - 8.0) / 6.4).clamp(12.0, 120.0) as usize;
                     let truncated = truncate_middle(&target_str, max_chars);
                     let shaped_short = shape_for_display(&truncated);
                     let shaped_full = shape_for_display(&target_str);
@@ -600,8 +520,8 @@ pub fn show_toolbar(
                         .add(
                             egui::Label::new(
                                 RichText::new(shaped_short.as_ref())
-                                    .size(11.5)
-                                    .color(palette.text_muted),
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
                             )
                             .truncate(),
                         )
@@ -983,6 +903,46 @@ fn show_view_menu(
             {
                 action = Some(ToolbarAction::SetAlwaysRunAsAdmin(always_admin));
             }
+
+            ui.add_space(2.0);
+            ui.separator();
+
+            // ── Export ──
+            menu_section_header(ui, "Export", palette);
+            ui.add_enabled_ui(state.has_tree, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let csv_btn = egui::Button::new(
+                        RichText::new("Export CSV...").size(11.8).color(if state.has_tree {
+                            palette.text_secondary
+                        } else {
+                            palette.text_muted
+                        }),
+                    )
+                    .fill(palette.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add(csv_btn).clicked() {
+                        action = Some(ToolbarAction::ExportCsv);
+                        ui.close_menu();
+                    }
+
+                    let json_btn = egui::Button::new(
+                        RichText::new("Export JSON...").size(11.8).color(if state.has_tree {
+                            palette.text_secondary
+                        } else {
+                            palette.text_muted
+                        }),
+                    )
+                    .fill(palette.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add(json_btn).clicked() {
+                        action = Some(ToolbarAction::ExportJson);
+                        ui.close_menu();
+                    }
+                });
+            });
         },
     );
 
@@ -1086,7 +1046,7 @@ fn all_disks_chip_button(ui: &mut Ui, active: bool, drive_count: usize, palette:
     );
 
     let tip = format!(
-        "Scan all {drive_count} local drives simultaneously (This PC)\nShows unified directory tree, treemap, and analytics across all disks"
+        "Sync all {drive_count} local drives simultaneously (This PC)\nShows unified directory tree, treemap, and analytics across all disks"
     );
     resp.on_hover_text(tip).clicked()
 }
@@ -1216,7 +1176,7 @@ mod tests {
 
     #[test]
     fn toolbar_rows_remain_disjoint_across_all_widths_and_zooms() {
-        for win_w in [920.0_f32, 1024.0, 1280.0, 1440.0, 1920.0] {
+        for win_w in [760.0_f32, 920.0, 1040.0, 1280.0, 1440.0, 1920.0] {
             for zoom in [0.80_f32, 1.0, 1.25, 1.45, 1.50] {
                 let avail_w = (win_w / zoom - 24.0).max(240.0);
                 let row_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(avail_w, 28.0));

@@ -555,7 +555,7 @@ mod imp {
                 hmenu,
                 insert_pos,
                 CMD_RESCAN_FOLDER,
-                "Rescan Folder in BoughByte",
+                "Resync Folder in BoughByte",
             )?;
             insert_pos += 1;
             insert_menu_string(hmenu, insert_pos, CMD_FOCUS_TREEMAP, "Focus in Treemap")?;

@@ -1,6 +1,6 @@
 [package]
 name = "boughbyte"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Fast native disk space analyzer for Windows, written in Rust."
 license = "MIT"
