@@ -131,10 +131,10 @@ pub fn scan_path(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, S
     finalize_tree(tree_res?, &progress)
 }
 
-const ALL_DISKS_FIRST_MERGE_MS: u64 = 80;
-const ALL_DISKS_MIN_MERGE_INTERVAL_MS: u64 = 150;
-const ALL_DISKS_MAX_MERGE_INTERVAL_MS: u64 = 400;
-const ALL_DISKS_MONITOR_TICK_MS: u64 = 25;
+const ALL_DISKS_FIRST_MERGE_MS: u64 = 50;
+const ALL_DISKS_MIN_MERGE_INTERVAL_MS: u64 = 80;
+const ALL_DISKS_MAX_MERGE_INTERVAL_MS: u64 = 220;
+const ALL_DISKS_MONITOR_TICK_MS: u64 = 16;
 
 /// Merges per-drive `ScanTree`s into a single unified `This PC (All Disks)` virtual-root tree.
 ///

@@ -1,4 +1,5 @@
 use crate::ui::RightTab;
+use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
     Palette, ThemeMode, draw_close_icon, draw_progress_bar, draw_search_icon, draw_shield_icon,
     toolbar_divider, truncate_middle,
@@ -125,7 +126,7 @@ pub fn show_toolbar(
                                     format!(
                                         "{} {} ({} free)",
                                         drive.path.display(),
-                                        drive.label,
+                                        shape_for_display(&drive.label),
                                         format_bytes(drive.free_bytes, SizeUnit::Auto)
                                     )
                                 };
@@ -166,7 +167,13 @@ pub fn show_toolbar(
                             ui.set_min_width(260.0);
                             for path_str in state.recent_paths {
                                 let display = truncate_middle(path_str, 48);
-                                if ui.button(display).on_hover_text(path_str).clicked() {
+                                let shaped_display = shape_for_display(&display);
+                                let shaped_full = shape_for_display(path_str);
+                                if ui
+                                    .button(shaped_display.as_ref())
+                                    .on_hover_text(shaped_full.as_ref())
+                                    .clicked()
+                                {
                                     action = ToolbarAction::StartScan(PathBuf::from(path_str));
                                     ui.close_menu();
                                 }
@@ -429,12 +436,15 @@ pub fn show_toolbar(
                     if avail > 320.0 {
                         toolbar_divider(ui, palette, 18.0);
                         let max_chars = ((avail - 280.0) / 6.5).clamp(16.0, 68.0) as usize;
+                        let truncated = truncate_middle(&target_str, max_chars);
+                        let shaped_short = shape_for_display(&truncated);
+                        let shaped_full = shape_for_display(&target_str);
                         ui.label(
-                            RichText::new(truncate_middle(&target_str, max_chars))
+                            RichText::new(shaped_short.as_ref())
                                 .size(11.5)
                                 .color(palette.text_muted),
                         )
-                        .on_hover_text(&target_str);
+                        .on_hover_text(shaped_full.as_ref());
                     }
                 }
 
@@ -856,7 +866,7 @@ fn drive_chip_button(ui: &mut Ui, drive: &DriveInfo, active: bool, palette: &Pal
         format!(
             "{} — {} ({})\nUsed: {} / {} ({:.1}%)\nFree: {}",
             drive.path.display(),
-            drive.label,
+            shape_for_display(&drive.label),
             drive.fs_name,
             format_bytes(drive.used_bytes(), SizeUnit::Auto),
             format_bytes(drive.total_bytes, SizeUnit::Auto),

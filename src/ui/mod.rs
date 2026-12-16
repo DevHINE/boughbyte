@@ -1,5 +1,6 @@
 pub mod charts;
 pub mod status_bar;
+pub mod text;
 pub mod theme;
 pub mod toolbar;
 pub mod tree_view;
@@ -10,6 +11,7 @@ use crate::ui::charts::{
     ChartsAction, show_extensions_tab, show_file_ages_tab, show_top_files_tab,
 };
 use crate::ui::status_bar::{StatusBarAction, show_status_bar};
+use crate::ui::text::{install_unicode_fallback_fonts, shape_for_display};
 use crate::ui::theme::{
     Palette, ThemeMode, apply_theme, draw_animated_scan_bar, draw_close_icon, draw_progress_bar,
     draw_shield_icon_sized,
@@ -186,6 +188,93 @@ struct Toast {
     expires_at: Instant,
 }
 
+#[derive(Debug, Default)]
+struct AnimatedCounters {
+    files: f64,
+    dirs: f64,
+    bytes: f64,
+    animating: bool,
+    settle_elapsed: f32,
+}
+
+impl AnimatedCounters {
+    fn reset(&mut self) {
+        self.files = 0.0;
+        self.dirs = 0.0;
+        self.bytes = 0.0;
+        self.animating = false;
+        self.settle_elapsed = 0.0;
+    }
+
+    fn is_animating(&self) -> bool {
+        self.animating
+    }
+
+    fn step(
+        &mut self,
+        target_files: u64,
+        target_dirs: u64,
+        target_bytes: u64,
+        dt: f32,
+        is_scanning: bool,
+    ) -> (u64, u64, u64) {
+        if is_scanning {
+            self.settle_elapsed = 0.0;
+        } else {
+            self.settle_elapsed = (self.settle_elapsed + dt).min(1.0);
+        }
+
+        if !is_scanning && self.settle_elapsed >= 0.28 {
+            self.files = target_files as f64;
+            self.dirs = target_dirs as f64;
+            self.bytes = target_bytes as f64;
+            self.animating = false;
+            return (target_files, target_dirs, target_bytes);
+        }
+
+        let rate = if is_scanning { 18.0_f64 } else { 22.0_f64 };
+        let alpha = 1.0 - (-rate * dt as f64).exp();
+
+        let mut moving = false;
+        moving |= smooth_counter(&mut self.files, target_files, alpha, false, is_scanning);
+        moving |= smooth_counter(&mut self.dirs, target_dirs, alpha, false, is_scanning);
+        moving |= smooth_counter(&mut self.bytes, target_bytes, alpha, true, is_scanning);
+        self.animating = moving;
+
+        (
+            self.files.round().max(0.0) as u64,
+            self.dirs.round().max(0.0) as u64,
+            self.bytes.round().max(0.0) as u64,
+        )
+    }
+}
+
+fn smooth_counter(
+    cur: &mut f64,
+    target: u64,
+    alpha: f64,
+    is_bytes: bool,
+    is_scanning: bool,
+) -> bool {
+    let t = target as f64;
+    let snap_tol = if is_bytes && !is_scanning {
+        (t * 0.0005).max(1.0)
+    } else {
+        1.0
+    };
+    if (t - *cur).abs() <= snap_tol {
+        *cur = t;
+        return false;
+    }
+    *cur += (t - *cur) * alpha;
+    if (t - *cur).abs() <= snap_tol {
+        *cur = t;
+        false
+    } else {
+        true
+    }
+}
+
 pub struct BoughByteApp {
     settings: AppSettings,
     drives: Vec<DriveInfo>,
@@ -197,6 +286,7 @@ pub struct BoughByteApp {
     tree: Option<ScanTree>,
     tree_gen: u64,
     active_scan: Option<ActiveScan>,
+    animated_counters: AnimatedCounters,
 
     tree_view: TreeViewState,
     treemap: TreemapView,
@@ -217,7 +307,11 @@ pub struct BoughByteApp {
 }
 
 impl BoughByteApp {
-    pub fn new(initial_path: Option<PathBuf>) -> Self {
+    pub fn new(ctx: &egui::Context, initial_path: Option<PathBuf>) -> Self {
+        // Install Windows Unicode fallback fonts before first frame so Arabic/CJK/international
+        // file & folder names render crisply with zero missing-glyph boxes.
+        install_unicode_fallback_fonts(ctx);
+
         // Remove any leftover .old executable from a prior auto-update
         updater::cleanup_old_binary();
 
@@ -247,6 +341,7 @@ impl BoughByteApp {
             tree: None,
             tree_gen: 0,
             active_scan: None,
+            animated_counters: AnimatedCounters::default(),
             tree_view,
             treemap: TreemapView::default(),
             right_tab: RightTab::Treemap,
@@ -339,6 +434,8 @@ impl BoughByteApp {
             let _ = tx.send(ScanEvent::Finished(res));
         });
 
+        self.animated_counters.reset();
+        self.tree_view.wake_animations();
         self.active_scan = Some(ActiveScan {
             progress,
             rx,
@@ -390,6 +487,8 @@ impl BoughByteApp {
             let _ = tx.send(ScanEvent::Finished(res));
         });
 
+        self.animated_counters.reset();
+        self.tree_view.wake_animations();
         self.active_scan = Some(ActiveScan {
             progress,
             rx,
@@ -474,6 +573,7 @@ impl BoughByteApp {
         self.tree = Some(tree);
         self.tree_gen = self.tree_gen.wrapping_add(1);
         self.tree_view.mark_dirty();
+        self.tree_view.wake_animations();
 
         if is_final {
             self.drives = scanner::list_drives();
@@ -979,10 +1079,13 @@ impl BoughByteApp {
                     );
                     ui.add_space(6.0);
                     for recent in &self.settings.recent_paths {
+                        let shaped = shape_for_display(recent);
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(recent).size(12.2).color(palette.accent),
+                                    RichText::new(shaped.as_ref())
+                                        .size(12.2)
+                                        .color(palette.accent),
                                 )
                                 .frame(false),
                             )
@@ -1214,7 +1317,8 @@ impl BoughByteApp {
                     })
                     .inner_margin(Margin::symmetric(14, 8))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&toast.message).size(12.2).color(
+                        let shaped_msg = shape_for_display(&toast.message);
+                        ui.label(RichText::new(shaped_msg.as_ref()).size(12.2).color(
                             if toast.is_error {
                                 palette.danger
                             } else {
@@ -1232,20 +1336,7 @@ impl eframe::App for BoughByteApp {
         self.poll_context_menu(ctx);
         self.poll_updates();
 
-        // Request smooth repaints ONLY while scanning, waiting on native menu, updating, or toast active.
-        // Zero idle CPU usage when stationary!
-        if self.active_scan.is_some()
-            || self.context_menu_rx.is_some()
-            || matches!(
-                self.update_status,
-                UpdateStatus::Checking
-                    | UpdateStatus::Downloading { .. }
-                    | UpdateStatus::Installing
-            )
-            || self.toast.is_some()
-        {
-            ctx.request_repaint_after(Duration::from_millis(60));
-        }
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
 
         let palette = if self.theme_applied != Some(self.settings.theme) {
             self.theme_applied = Some(self.settings.theme);
@@ -1271,8 +1362,35 @@ impl eframe::App for BoughByteApp {
             self.refresh_current_target();
         }
 
-        let progress_snap = self.active_scan.as_ref().map(|s| s.progress.snapshot());
         let is_scanning = self.active_scan.is_some();
+        let progress_snap = self.active_scan.as_ref().map(|s| {
+            let mut snap = s.progress.snapshot();
+            let (files, dirs, bytes) = self.animated_counters.step(
+                snap.files_scanned,
+                snap.dirs_scanned,
+                snap.bytes_scanned,
+                dt,
+                true,
+            );
+            snap.files_scanned = files;
+            snap.dirs_scanned = dirs;
+            snap.bytes_scanned = bytes;
+            snap
+        });
+        if !is_scanning && self.animated_counters.is_animating() {
+            if let Some(ref tree) = self.tree {
+                let root = tree.root_node();
+                self.animated_counters.step(
+                    root.file_count,
+                    root.folder_count,
+                    root.allocated,
+                    dt,
+                    false,
+                );
+            } else {
+                self.animated_counters.reset();
+            }
+        }
 
         // Top Panel: Sleek 2-Row Toolbar + Optional Auto-Update Banner
         let mut toolbar_action = ToolbarAction::None;
@@ -1495,6 +1613,8 @@ impl eframe::App for BoughByteApp {
                             self.settings.unit,
                             self.settings.visible_columns,
                             &self.filter_text,
+                            dt,
+                            is_scanning,
                         );
                     }
                     return;
@@ -1580,6 +1700,8 @@ impl eframe::App for BoughByteApp {
                         self.settings.unit,
                         self.settings.visible_columns,
                         &self.filter_text,
+                        dt,
+                        is_scanning,
                     );
                 }
 
@@ -1816,6 +1938,26 @@ impl eframe::App for BoughByteApp {
         // Overlays: Startup Admin Modal & Toast
         self.render_admin_startup_modal(ctx, &palette);
         self.render_toast(ctx, &palette);
+
+        // Request full 60fps smooth frames while scanning OR while any counter/row animation
+        // hasn't settled yet; once scanning finishes and animations settle (~0.25s), stop
+        // requesting repaints so idle CPU stays at 0%!
+        if self.active_scan.is_some()
+            || self.animated_counters.is_animating()
+            || self.tree_view.is_animating()
+        {
+            ctx.request_repaint();
+        } else if self.context_menu_rx.is_some()
+            || matches!(
+                self.update_status,
+                UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing
+            )
+            || self.toast.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
     }
 }
 
@@ -1844,7 +1986,7 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
     let title = if drive.label.is_empty() {
         format!("Local Disk ({}:)", drive.letter)
     } else {
-        format!("{} ({}:)", drive.label, drive.letter)
+        format!("{} ({}:)", shape_for_display(&drive.label), drive.letter)
     };
 
     ui.painter().text(
@@ -1946,5 +2088,31 @@ mod tests {
                 .and_then(|s| s.to_str()),
             Some("BoughByte")
         );
+    }
+
+    #[test]
+    fn animated_counters_smoothly_climb_and_settle_after_scan() {
+        let mut c = AnimatedCounters::default();
+        c.reset();
+
+        // First 60fps frame (16.6ms) while scanning climbs smoothly rather than jumping straight to target
+        let (f1, d1, b1) = c.step(10_000, 500, 1_000_000_000, 1.0 / 60.0, true);
+        assert!(f1 > 0 && f1 < 10_000, "f1={f1}");
+        assert!(d1 > 0 && d1 < 500, "d1={d1}");
+        assert!(b1 > 0 && b1 < 1_000_000_000, "b1={b1}");
+        assert!(c.is_animating());
+
+        // Subsequent frames climb monotonically
+        let (f2, _, b2) = c.step(10_000, 500, 1_000_000_000, 1.0 / 60.0, true);
+        assert!(f2 > f1 && f2 < 10_000);
+        assert!(b2 > b1 && b2 < 1_000_000_000);
+
+        // Once scanning finishes, settles to exact final targets within ~0.3s and stops animating
+        let mut last = (0, 0, 0);
+        for _ in 0..20 {
+            last = c.step(10_000, 500, 1_000_000_000, 1.0 / 60.0, false);
+        }
+        assert_eq!(last, (10_000, 500, 1_000_000_000));
+        assert!(!c.is_animating());
     }
 }

@@ -1,3 +1,4 @@
+use crate::ui::text::shape_for_display;
 use crate::ui::theme::{Palette, draw_badge, draw_progress_bar, toolbar_divider};
 use boughbyte::model::{
     ProgressSnapshot, ScanEngineKind, ScanTree, SizeUnit, format_bytes, format_count,
@@ -58,13 +59,13 @@ pub fn show_status_bar(
                             toolbar_divider(ui, palette, 14.0);
                             let max_chars =
                                 ((ui.available_width() / 6.5) as usize).clamp(24, 120);
+                            let truncated =
+                                crate::ui::theme::truncate_middle(&snap.current_path, max_chars);
+                            let shaped = shape_for_display(&truncated);
                             ui.label(
-                                RichText::new(crate::ui::theme::truncate_middle(
-                                    &snap.current_path,
-                                    max_chars,
-                                ))
-                                .size(11.5)
-                                .color(palette.text_muted),
+                                RichText::new(shaped.as_ref())
+                                    .size(11.5)
+                                    .color(palette.text_muted),
                             );
                         }
                     } else {

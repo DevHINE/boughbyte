@@ -1,3 +1,4 @@
+use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
     Palette, compact_tabular_font, draw_file_icon, draw_progress_bar, file_category_for_ext,
     file_category_for_name, truncate_middle,
@@ -88,10 +89,11 @@ pub fn show_extensions_tab(
                         } else {
                             ext.extension.clone()
                         };
+                        let shaped_ext = shape_for_display(&ext_label);
                         ui.painter().text(
                             Pos2::new(row_rect.left() + 18.0, row_rect.center().y),
                             Align2::LEFT_CENTER,
-                            &ext_label,
+                            shaped_ext.as_ref(),
                             FontId::monospace(11.5),
                             palette.text_primary,
                         );
@@ -130,7 +132,7 @@ pub fn show_extensions_tab(
 
                         resp.on_hover_text(format!(
                             "{} ({})\nSize: {}  •  Allocated: {}\nFiles: {}  •  Share: {}",
-                            ext_label,
+                            shaped_ext,
                             cat.label(),
                             format_bytes(ext.size, size_unit),
                             format_bytes(ext.allocated, size_unit),
@@ -220,10 +222,11 @@ pub fn show_extensions_tab(
                         } else {
                             ext.extension.as_str()
                         };
+                        let shaped_label = shape_for_display(label);
                         ui.painter().text(
                             Pos2::new(r.left() + 20.0, r.center().y),
                             Align2::LEFT_CENTER,
-                            label,
+                            shaped_label.as_ref(),
                             tab_font.clone(),
                             palette.text_primary,
                         );
@@ -383,10 +386,11 @@ pub fn show_top_files_tab(
                     Pos2::new(rect.left() + w_rank + w_name - 6.0, rect.bottom()),
                 );
                 let clip_painter = ui.painter().with_clip_rect(text_clip);
+                let shaped_name = shape_for_display(&entry.name);
                 clip_painter.text(
                     Pos2::new(text_left, rect.top() + 10.5),
                     Align2::LEFT_CENTER,
-                    &entry.name,
+                    shaped_name.as_ref(),
                     FontId::proportional(12.2),
                     palette.text_primary,
                 );
@@ -396,10 +400,12 @@ pub fn show_top_files_tab(
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let max_chars = ((text_clip.width() / 6.2) as usize).max(16);
+                let truncated_parent = truncate_middle(&parent_display, max_chars);
+                let shaped_parent = shape_for_display(&truncated_parent);
                 clip_painter.text(
                     Pos2::new(text_left, rect.top() + 24.0),
                     Align2::LEFT_CENTER,
-                    truncate_middle(&parent_display, max_chars),
+                    shaped_parent.as_ref(),
                     FontId::proportional(10.5),
                     palette.text_muted,
                 );
@@ -438,9 +444,10 @@ pub fn show_top_files_tab(
                     action = ChartsAction::ShowNativeContextMenu(nid);
                 }
 
+                let full_path_str = entry.full_path.to_string_lossy();
                 resp.on_hover_text(format!(
                     "{}\nSize: {}  •  Allocated: {}\nModified: {}\nClick to locate in tree  •  Right-click for Windows menu",
-                    entry.full_path.display(),
+                    shape_for_display(&full_path_str),
                     format_bytes(entry.size, size_unit),
                     format_bytes(entry.allocated, size_unit),
                     format_timestamp(entry.modified),

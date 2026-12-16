@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const DEFAULT_FIRST_SNAPSHOT_MS: u64 = 50;
-const DEFAULT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 120;
-const MAX_SNAPSHOT_INTERVAL_MS: u64 = 600;
-const PATH_UPDATE_INTERVAL_MS: u64 = 60;
+const DEFAULT_FIRST_SNAPSHOT_MS: u64 = 40;
+const DEFAULT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 70;
+const MAX_SNAPSHOT_INTERVAL_MS: u64 = 220;
+const PATH_UPDATE_INTERVAL_MS: u64 = 50;
+const PROGRESS_FLUSH_BATCH_SIZE: u64 = 64;
 
 /// Scans `root` using parallel multi-threaded directory enumeration without intermediate snapshots.
 pub fn scan_parallel_win32(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
@@ -174,7 +175,7 @@ impl<'a> StreamContext<'a> {
             0
         } else {
             build_ms
-                .saturating_mul(4)
+                .saturating_mul(2)
                 .clamp(self.min_interval_ms, MAX_SNAPSHOT_INTERVAL_MS)
         };
         self.next_snapshot_ms.store(
@@ -456,6 +457,27 @@ fn scan_dir_live_win32(
                     children: Vec::new(),
                 });
             }
+
+            if local_files + local_dirs >= PROGRESS_FLUSH_BATCH_SIZE {
+                if local_files > 0 {
+                    ctx.progress
+                        .files_scanned
+                        .fetch_add(local_files, Ordering::Relaxed);
+                    local_files = 0;
+                }
+                if local_dirs > 0 {
+                    ctx.progress
+                        .dirs_scanned
+                        .fetch_add(local_dirs, Ordering::Relaxed);
+                    local_dirs = 0;
+                }
+                if local_bytes > 0 {
+                    ctx.progress
+                        .bytes_scanned
+                        .fetch_add(local_bytes, Ordering::Relaxed);
+                    local_bytes = 0;
+                }
+            }
         }
 
         let next_ok = unsafe { FindNextFileW(handle, &mut find_data) };
@@ -668,6 +690,27 @@ fn scan_dir_live_portable(
                 is_compressed: false,
                 children: Vec::new(),
             });
+        }
+
+        if local_files + local_dirs >= PROGRESS_FLUSH_BATCH_SIZE {
+            if local_files > 0 {
+                ctx.progress
+                    .files_scanned
+                    .fetch_add(local_files, Ordering::Relaxed);
+                local_files = 0;
+            }
+            if local_dirs > 0 {
+                ctx.progress
+                    .dirs_scanned
+                    .fetch_add(local_dirs, Ordering::Relaxed);
+                local_dirs = 0;
+            }
+            if local_bytes > 0 {
+                ctx.progress
+                    .bytes_scanned
+                    .fetch_add(local_bytes, Ordering::Relaxed);
+                local_bytes = 0;
+            }
         }
     }
 

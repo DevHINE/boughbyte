@@ -23,11 +23,13 @@ const MFT_FLAG_IN_USE: u16 = 0x0001;
 const MFT_FLAG_DIRECTORY: u16 = 0x0002;
 
 #[cfg(windows)]
-const MFT_READ_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const MFT_READ_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(windows)]
-const MFT_FIRST_SNAPSHOT_MS: u64 = 80;
-const MFT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 150;
-const MFT_MAX_SNAPSHOT_INTERVAL_MS: u64 = 650;
+const MFT_FIRST_SNAPSHOT_MS: u64 = 40;
+const MFT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 70;
+const MFT_MAX_SNAPSHOT_INTERVAL_MS: u64 = 220;
+#[cfg(windows)]
+const MFT_PROGRESS_FLUSH_STRIDE: usize = 256;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MftNameLink {
@@ -635,7 +637,7 @@ where
         }
 
         dirs_processed += 1;
-        if stream.emit_snapshots && dirs_processed.is_multiple_of(512) && !stack.is_empty() {
+        if stream.emit_snapshots && dirs_processed.is_multiple_of(256) && !stack.is_empty() {
             let elapsed = stream.started.elapsed().as_millis() as u64;
             if elapsed >= stream.next_snapshot_ms {
                 let snap_started = Instant::now();
@@ -648,7 +650,7 @@ where
                 (stream.on_snapshot)(snap);
                 let build_ms = snap_started.elapsed().as_millis() as u64;
                 let delay = build_ms
-                    .saturating_mul(4)
+                    .saturating_mul(2)
                     .clamp(MFT_MIN_SNAPSHOT_INTERVAL_MS, MFT_MAX_SNAPSHOT_INTERVAL_MS);
                 stream.next_snapshot_ms = stream
                     .started
@@ -918,7 +920,7 @@ where
             current_record_num += record_count as u64;
             records.reserve(record_count);
 
-            for parsed_opt in parsed_chunk {
+            for (chunk_idx, parsed_opt) in parsed_chunk.into_iter().enumerate() {
                 if let Some(parsed) = parsed_opt {
                     if parsed.base_record_ref != 0 {
                         records.push(None);
@@ -944,6 +946,12 @@ where
                     }
                 } else {
                     records.push(None);
+                }
+
+                if (chunk_idx + 1).is_multiple_of(MFT_PROGRESS_FLUSH_STRIDE) {
+                    progress.files_scanned.store(files_count, Ordering::Relaxed);
+                    progress.dirs_scanned.store(dirs_count, Ordering::Relaxed);
+                    progress.bytes_scanned.store(bytes_count, Ordering::Relaxed);
                 }
             }
 
@@ -992,7 +1000,7 @@ where
                     }
                     let build_ms = snap_started.elapsed().as_millis() as u64;
                     let delay = build_ms
-                        .saturating_mul(4)
+                        .saturating_mul(2)
                         .clamp(MFT_MIN_SNAPSHOT_INTERVAL_MS, MFT_MAX_SNAPSHOT_INTERVAL_MS);
                     next_snapshot_ms =
                         started.elapsed().as_millis().saturating_add(delay as u128) as u64;

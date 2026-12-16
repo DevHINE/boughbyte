@@ -1,3 +1,4 @@
+use crate::ui::text::shape_for_display;
 use crate::ui::theme::{FileCategory, Palette, ThemeMode, file_category_for_name};
 use boughbyte::model::{
     DisplayMode, NodeId, ScanTree, SizeUnit, format_bytes, format_count, format_percent,
@@ -147,7 +148,8 @@ impl TreemapView {
                         }
                         let is_last = idx + 1 == chain_len;
                         let name = tree.get(aid).map(|n| n.name.as_str()).unwrap_or("?");
-                        let rt = RichText::new(name).size(11.5).color(if is_last {
+                        let shaped = shape_for_display(name);
+                        let rt = RichText::new(shaped.as_ref()).size(11.5).color(if is_last {
                             palette.accent
                         } else {
                             palette.text_secondary
@@ -265,10 +267,15 @@ impl TreemapView {
                         } else {
                             item.allocated
                         };
+                        let shaped_label = shape_for_display(&item.label);
                         let title = if text_clip.width() >= 115.0 {
-                            format!("{}  ({})", item.label, format_bytes(metric_val, size_unit))
+                            format!(
+                                "{}  ({})",
+                                shaped_label,
+                                format_bytes(metric_val, size_unit)
+                            )
                         } else {
-                            item.label.clone()
+                            shaped_label.into_owned()
                         };
                         hp.text(
                             Pos2::new(text_clip.left(), header.center().y),
@@ -361,10 +368,11 @@ impl TreemapView {
                         let label_color = Color32::from_rgb(246, 249, 252);
                         let sub_color = Color32::from_rgba_unmultiplied(235, 242, 250, 210);
 
+                        let shaped_label = shape_for_display(&item.label);
                         tile_painter.text(
                             Pos2::new(text_rect.left(), text_rect.top()),
                             Align2::LEFT_TOP,
-                            &item.label,
+                            shaped_label.as_ref(),
                             FontId::proportional(11.0),
                             label_color,
                         );
@@ -588,7 +596,7 @@ fn handle_tile_interaction(
         };
         resp.clone().on_hover_text(format!(
             "{} ({})\nSize: {}  •  Allocated: {}\nShare: {}  •  {} files, {} folders{}",
-            item.label,
+            shape_for_display(&item.label),
             kind_str,
             format_bytes(item.size, size_unit),
             format_bytes(item.allocated, size_unit),

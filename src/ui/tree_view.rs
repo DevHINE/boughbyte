@@ -1,3 +1,4 @@
+use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
     Palette, compact_tabular_font, draw_chevron, draw_file_icon, draw_files_group_icon,
     draw_folder_icon, draw_progress_bar, draw_sort_caret,
@@ -11,7 +12,7 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const ROW_HEIGHT: f32 = 25.0;
@@ -84,6 +85,25 @@ pub struct FlatRow {
     pub pct_of_parent: f32, // 0.0..=1.0
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AnimatedRowValues {
+    size: f64,
+    allocated: f64,
+    file_count: f64,
+    folder_count: f64,
+    pct: f32,
+    last_frame: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DisplayedRowMetrics {
+    size: u64,
+    allocated: u64,
+    file_count: u64,
+    folder_count: u64,
+    pct: f32,
+}
+
 pub struct TreeViewState {
     pub expanded: HashSet<NodeId>,
     pub expanded_file_groups: HashSet<NodeId>,
@@ -96,6 +116,10 @@ pub struct TreeViewState {
     pub scroll_to_row: Option<usize>,
     last_filter: String,
     last_display_mode: DisplayMode,
+    row_anims: HashMap<String, AnimatedRowValues>,
+    anim_frame: u64,
+    anim_active: bool,
+    settle_elapsed: f32,
 }
 
 impl Default for TreeViewState {
@@ -112,6 +136,10 @@ impl Default for TreeViewState {
             scroll_to_row: None,
             last_filter: String::new(),
             last_display_mode: DisplayMode::Allocated,
+            row_anims: HashMap::new(),
+            anim_frame: 0,
+            anim_active: false,
+            settle_elapsed: 1.0,
         }
     }
 }
@@ -124,6 +152,17 @@ impl TreeViewState {
         self.selected = Some(tree.root);
         self.dirty = true;
         self.scroll_to_row = Some(0);
+        self.row_anims.clear();
+        self.anim_active = false;
+        self.settle_elapsed = 0.0;
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.anim_active
+    }
+
+    pub fn wake_animations(&mut self) {
+        self.settle_elapsed = 0.0;
     }
 
     pub fn capture_path_state(&self, tree: &ScanTree) -> TreePathState {
@@ -283,14 +322,26 @@ impl TreeViewState {
             return;
         }
 
-        let needle = filter_text.trim().to_ascii_lowercase();
-        let has_filter = !needle.is_empty();
+        let trimmed_filter = filter_text.trim();
+        let has_filter = !trimmed_filter.is_empty();
 
         // Compute bottom-up visibility bitset when filtering so only matches + their ancestor chain appear.
+        // Fast ASCII path when query is ASCII; full Unicode case-folding when query contains Arabic/Unicode!
         let visible_mask: Option<Vec<bool>> = if has_filter {
+            let is_ascii_query = trimmed_filter.is_ascii();
+            let needle = if is_ascii_query {
+                trimmed_filter.to_ascii_lowercase()
+            } else {
+                trimmed_filter.to_lowercase()
+            };
             let mut mask = vec![false; tree.nodes.len()];
             for (idx, node) in tree.nodes.iter().enumerate() {
-                if node.name.to_ascii_lowercase().contains(&needle) {
+                let matched = if is_ascii_query {
+                    node.name.to_ascii_lowercase().contains(&needle)
+                } else {
+                    node.name.to_lowercase().contains(&needle)
+                };
+                if matched {
                     mask[idx] = true;
                     let mut cur = node.parent;
                     let mut guard = 0usize;
@@ -515,8 +566,21 @@ impl TreeViewState {
         size_unit: SizeUnit,
         visible_cols: VisibleColumns,
         filter_text: &str,
+        dt: f32,
+        is_scanning: bool,
     ) -> TreeAction {
         self.ensure_flattened(tree, filter_text, display_mode);
+
+        self.anim_frame = self.anim_frame.wrapping_add(1);
+        self.anim_active = false;
+        if is_scanning {
+            self.settle_elapsed = 0.0;
+        } else {
+            self.settle_elapsed = (self.settle_elapsed + dt).min(1.0);
+        }
+        let force_snap = !is_scanning && self.settle_elapsed >= 0.28;
+        let rate = if is_scanning { 18.0_f64 } else { 22.0_f64 };
+        let alpha = 1.0 - (-rate * dt as f64).exp();
 
         let mut action = TreeAction::None;
 
@@ -557,10 +621,12 @@ impl TreeViewState {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row_idx in row_range {
                 let row = self.rows[row_idx];
+                let metrics = self.step_row_animation(tree, row, alpha, is_scanning, force_snap);
                 let row_action = self.render_row(
                     ui,
                     row_idx,
                     row,
+                    metrics,
                     &cols,
                     tree,
                     palette,
@@ -574,6 +640,13 @@ impl TreeViewState {
                 }
             }
         });
+
+        // Keep row animation cache bounded when user scrolls across huge trees
+        if self.row_anims.len() > 2048 {
+            let cur_frame = self.anim_frame;
+            self.row_anims
+                .retain(|_, v| cur_frame.saturating_sub(v.last_frame) <= 180);
+        }
 
         if let Some(id) = toggle_expand_dir {
             if !self.expanded.remove(&id) {
@@ -589,6 +662,121 @@ impl TreeViewState {
         }
 
         action
+    }
+
+    fn step_row_animation(
+        &mut self,
+        tree: &ScanTree,
+        row: FlatRow,
+        alpha: f64,
+        is_scanning: bool,
+        force_snap: bool,
+    ) -> DisplayedRowMetrics {
+        let (target_size, target_alloc, target_files, target_folders) = match row.kind {
+            FlatRowKind::Node(id) => {
+                let n = &tree.nodes[id];
+                (n.size, n.allocated, n.file_count, n.folder_count)
+            }
+            FlatRowKind::VirtualFilesGroup {
+                size,
+                allocated,
+                file_count,
+                ..
+            } => (size, allocated, file_count, 0),
+        };
+        let target_pct = row.pct_of_parent.clamp(0.0, 1.0);
+
+        let key = row_anim_key(tree, row.kind);
+        let frame = self.anim_frame;
+
+        if let Some(anim) = self.row_anims.get_mut(&key) {
+            anim.last_frame = frame;
+            if force_snap {
+                anim.size = target_size as f64;
+                anim.allocated = target_alloc as f64;
+                anim.file_count = target_files as f64;
+                anim.folder_count = target_folders as f64;
+                anim.pct = target_pct;
+            } else {
+                let mut moving = false;
+                moving |= smooth_metric(&mut anim.size, target_size, alpha, true, is_scanning);
+                moving |=
+                    smooth_metric(&mut anim.allocated, target_alloc, alpha, true, is_scanning);
+                moving |= smooth_metric(
+                    &mut anim.file_count,
+                    target_files,
+                    alpha,
+                    false,
+                    is_scanning,
+                );
+                moving |= smooth_metric(
+                    &mut anim.folder_count,
+                    target_folders,
+                    alpha,
+                    false,
+                    is_scanning,
+                );
+                moving |= smooth_pct(&mut anim.pct, target_pct, alpha as f32);
+                if moving {
+                    self.anim_active = true;
+                }
+            }
+            DisplayedRowMetrics {
+                size: anim.size.round().max(0.0) as u64,
+                allocated: anim.allocated.round().max(0.0) as u64,
+                file_count: anim.file_count.round().max(0.0) as u64,
+                folder_count: anim.folder_count.round().max(0.0) as u64,
+                pct: anim.pct.clamp(0.0, 1.0),
+            }
+        } else if is_scanning {
+            // Brand-new visible row appearing during a live scan: glide smoothly upward from 0!
+            let mut anim = AnimatedRowValues {
+                size: 0.0,
+                allocated: 0.0,
+                file_count: 0.0,
+                folder_count: 0.0,
+                pct: 0.0,
+                last_frame: frame,
+            };
+            let mut moving = false;
+            moving |= smooth_metric(&mut anim.size, target_size, alpha, true, true);
+            moving |= smooth_metric(&mut anim.allocated, target_alloc, alpha, true, true);
+            moving |= smooth_metric(&mut anim.file_count, target_files, alpha, false, true);
+            moving |= smooth_metric(&mut anim.folder_count, target_folders, alpha, false, true);
+            moving |= smooth_pct(&mut anim.pct, target_pct, alpha as f32);
+            if moving {
+                self.anim_active = true;
+            }
+            let out = DisplayedRowMetrics {
+                size: anim.size.round().max(0.0) as u64,
+                allocated: anim.allocated.round().max(0.0) as u64,
+                file_count: anim.file_count.round().max(0.0) as u64,
+                folder_count: anim.folder_count.round().max(0.0) as u64,
+                pct: anim.pct.clamp(0.0, 1.0),
+            };
+            self.row_anims.insert(key, anim);
+            out
+        } else {
+            // Idle/completed tree: newly scrolled or expanded rows appear immediately at exact values.
+            self.row_anims.insert(
+                key,
+                AnimatedRowValues {
+                    size: target_size as f64,
+                    allocated: target_alloc as f64,
+                    file_count: target_files as f64,
+                    folder_count: target_folders as f64,
+                    pct: target_pct,
+                    last_frame: frame,
+                },
+            );
+            DisplayedRowMetrics {
+                size: target_size,
+                allocated: target_alloc,
+                file_count: target_files,
+                folder_count: target_folders,
+                pct: target_pct,
+            }
+        }
     }
 
     fn handle_keyboard(&mut self, ui: &Ui, tree: &ScanTree) -> TreeAction {
@@ -852,6 +1040,7 @@ impl TreeViewState {
         ui: &mut Ui,
         row_idx: usize,
         row: FlatRow,
+        metrics: DisplayedRowMetrics,
         cols: &ColumnLayout,
         tree: &ScanTree,
         palette: &Palette,
@@ -891,11 +1080,12 @@ impl TreeViewState {
             Vec2::new(cols.w_name, ROW_HEIGHT),
         );
 
-        let is_large = row.pct_of_parent >= 0.15 && row.depth > 0;
-        if row.pct_of_parent > 0.005 {
+        let anim_pct = metrics.pct;
+        let is_large = anim_pct >= 0.15 && row.depth > 0;
+        if anim_pct > 0.005 {
             let bar_margin_x = 3.0;
             let bar_max_w = (name_cell.width() - bar_margin_x * 2.0).max(0.0);
-            let bar_w = (bar_max_w * row.pct_of_parent.clamp(0.0, 1.0)).max(2.0);
+            let bar_w = (bar_max_w * anim_pct.clamp(0.0, 1.0)).max(2.0);
             let bar_rect = Rect::from_min_size(
                 Pos2::new(name_cell.left() + bar_margin_x, name_cell.top() + 2.0),
                 Vec2::new(bar_w, ROW_HEIGHT - 4.0),
@@ -961,7 +1151,7 @@ impl TreeViewState {
         );
         let clip_painter = painter.with_clip_rect(text_clip);
 
-        let (size_val, alloc_val, files_val, folders_val, mod_val) = match row.kind {
+        let mod_val = match row.kind {
             FlatRowKind::Node(id) => {
                 let node = &tree.nodes[id];
                 if node.is_dir {
@@ -982,12 +1172,14 @@ impl TreeViewState {
                     palette.text_primary
                 };
 
-                let mut display_name = node.name.clone();
-                if node.is_reparse {
-                    display_name.push_str("  [link]");
+                let shaped_name = shape_for_display(&node.name);
+                let display_name = if node.is_reparse {
+                    format!("{shaped_name}  [link]")
                 } else if node.is_cloud_offline {
-                    display_name.push_str("  [cloud]");
-                }
+                    format!("{shaped_name}  [cloud]")
+                } else {
+                    shaped_name.into_owned()
+                };
 
                 // Render with bold weight when >= 15% of parent, italic when cloud-offline
                 let rich = {
@@ -1009,23 +1201,11 @@ impl TreeViewState {
                 let ty = row_rect.center().y - galley.size().y * 0.5;
                 clip_painter.galley(Pos2::new(text_left, ty), galley, text_col);
 
-                (
-                    node.size,
-                    node.allocated,
-                    node.file_count,
-                    node.folder_count,
-                    node.modified,
-                )
+                node.modified
             }
-            FlatRowKind::VirtualFilesGroup {
-                file_count,
-                size,
-                allocated,
-                modified,
-                ..
-            } => {
+            FlatRowKind::VirtualFilesGroup { modified, .. } => {
                 draw_files_group_icon(painter, icon_rect, palette.text_secondary, palette.bg_panel);
-                let label = format!("[{} Files]", format_count(file_count));
+                let label = format!("[{} Files]", format_count(metrics.file_count));
                 clip_painter.text(
                     Pos2::new(text_left, row_rect.center().y),
                     Align2::LEFT_CENTER,
@@ -1033,9 +1213,14 @@ impl TreeViewState {
                     FontId::proportional(12.2),
                     palette.text_secondary,
                 );
-                (size, allocated, file_count, 0, modified)
+                modified
             }
         };
+
+        let size_val = metrics.size;
+        let alloc_val = metrics.allocated;
+        let files_val = metrics.file_count;
+        let folders_val = metrics.folder_count;
 
         // Right numeric columns (tabular monospace for razor-sharp alignment)
         let tab_font = compact_tabular_font();
@@ -1085,7 +1270,7 @@ impl TreeViewState {
             draw_progress_bar(
                 painter,
                 bar_rect,
-                row.pct_of_parent,
+                anim_pct,
                 palette.bar_inline,
                 palette.bar_track,
                 3.0,
@@ -1093,7 +1278,7 @@ impl TreeViewState {
             painter.text(
                 Pos2::new(cell.right() - 6.0, cell.center().y),
                 Align2::RIGHT_CENTER,
-                format_percent(row.pct_of_parent * 100.0),
+                format_percent(anim_pct * 100.0),
                 tab_font.clone(),
                 active_col(display_mode == DisplayMode::Percent),
             );
@@ -1227,9 +1412,10 @@ impl TreeViewState {
             if node.is_cloud_offline || node.is_compressed || node.is_reparse {
                 let attrs = node.attributes_string();
                 let full = tree.full_path(id);
+                let full_str = full.to_string_lossy();
                 resp.on_hover_text(format!(
                     "{}\nSize: {}  |  Allocated: {}  |  Attrs: {}",
-                    full.display(),
+                    shape_for_display(&full_str),
                     format_bytes(node.size, size_unit),
                     format_bytes(node.allocated, size_unit),
                     attrs
@@ -1243,6 +1429,66 @@ impl TreeViewState {
 
         action
     }
+}
+
+fn smooth_metric(
+    cur: &mut f64,
+    target: u64,
+    alpha: f64,
+    is_bytes: bool,
+    is_scanning: bool,
+) -> bool {
+    let t = target as f64;
+    let snap_tol = if is_bytes && !is_scanning {
+        (t * 0.0005).max(1.0)
+    } else {
+        1.0
+    };
+    if (t - *cur).abs() <= snap_tol {
+        *cur = t;
+        return false;
+    }
+    *cur += (t - *cur) * alpha;
+    if (t - *cur).abs() <= snap_tol {
+        *cur = t;
+        false
+    } else {
+        true
+    }
+}
+
+fn smooth_pct(cur: &mut f32, target: f32, alpha: f32) -> bool {
+    const SNAP_TOL: f32 = 0.0005;
+    if (target - *cur).abs() <= SNAP_TOL {
+        *cur = target;
+        return false;
+    }
+    *cur += (target - *cur) * alpha;
+    if (target - *cur).abs() <= SNAP_TOL {
+        *cur = target;
+        false
+    } else {
+        true
+    }
+}
+
+fn row_anim_key(tree: &ScanTree, kind: FlatRowKind) -> String {
+    let (id, suffix) = match kind {
+        FlatRowKind::Node(id) => (id, None),
+        FlatRowKind::VirtualFilesGroup { parent_id, .. } => (parent_id, Some("[files]")),
+    };
+    let mut key = if id == tree.root {
+        String::new()
+    } else if let Some(segs) = rel_path_segments(tree, id) {
+        segs.join("\0")
+    } else {
+        id.to_string()
+    };
+    if let Some(suf) = suffix {
+        key.push('\0');
+        key.push_str(suf);
+    }
+    key
 }
 
 fn compute_row_fraction(tree: &ScanTree, id: NodeId, mode: DisplayMode) -> f32 {
@@ -1516,5 +1762,62 @@ mod tests {
         assert_eq!(minimal.w_folders, 0.0);
         assert_eq!(minimal.w_mod, 0.0);
         assert!(minimal.w_name > all.w_name);
+    }
+
+    #[test]
+    fn unicode_filter_matches_arabic_and_international_names() {
+        let mut tree = ScanTree::new(PathBuf::from(r"C:\Root"), ScanStats::default());
+        let ar_dir = tree.add_node(0, make_dir("مستندات العمل"));
+        let ar_file = tree.add_node(ar_dir, make_file("تقرير 2026.pdf", 4096));
+        let _en_dir = tree.add_node(0, make_dir("Documents"));
+
+        let mut view = TreeViewState::default();
+        view.ensure_flattened(&tree, "تقرير", DisplayMode::Allocated);
+
+        // Root + Arabic parent folder + matching Arabic file should be visible; unrelated English dir hidden.
+        let ids: Vec<NodeId> = view
+            .rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                FlatRowKind::Node(id) => Some(id),
+                FlatRowKind::VirtualFilesGroup { .. } => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![0, ar_dir, ar_file]);
+    }
+
+    #[test]
+    fn row_animations_glide_smoothly_during_scan_and_settle_after() {
+        let mut tree = ScanTree::new(PathBuf::from(r"C:\Root"), ScanStats::default());
+        let dir = tree.add_node(0, make_dir("Projects"));
+        let _file = tree.add_node(dir, make_file("archive.zip", 100_000));
+        tree.recompute_aggregates();
+
+        let mut view = TreeViewState::default();
+        view.reset_for_tree(&tree);
+        view.ensure_flattened(&tree, "", DisplayMode::Allocated);
+
+        let row = view.rows[1]; // "Projects"
+        let dt = 1.0 / 60.0_f32;
+        let alpha_scan = 1.0 - (-18.0_f64 * dt as f64).exp();
+
+        // First live frame smoothly starts climbing from 0 instead of jumping straight to 100_000
+        let m1 = view.step_row_animation(&tree, row, alpha_scan, true, false);
+        assert!(m1.size > 0 && m1.size < 100_000, "m1.size={}", m1.size);
+        assert!(m1.pct > 0.0 && m1.pct < 1.0, "m1.pct={}", m1.pct);
+        assert!(view.is_animating());
+
+        // Second frame climbs higher
+        let m2 = view.step_row_animation(&tree, row, alpha_scan, true, false);
+        assert!(m2.size > m1.size && m2.size < 100_000);
+        assert!(m2.pct > m1.pct);
+
+        // Once scan finishes and settles (force_snap after ~0.28s), snaps cleanly to exact final values
+        view.anim_active = false;
+        let m_final = view.step_row_animation(&tree, row, alpha_scan, false, true);
+        assert_eq!(m_final.size, 100_000);
+        assert_eq!(m_final.file_count, 1);
+        assert!((m_final.pct - 1.0).abs() < 1e-4);
+        assert!(!view.is_animating());
     }
 }

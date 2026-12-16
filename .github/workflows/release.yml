@@ -98,6 +98,52 @@ jobs:
             exit 1
           }
 
+      - name: Build Windows Setup installer (Inno Setup 6)
+        if: steps.check.outputs.should_release == 'true'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:APP_VERSION
+
+          $candidatePaths = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+
+          $iscc = $candidatePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found; installing Inno Setup via Chocolatey..."
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = $candidatePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) {
+              $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+              if ($cmd) { $iscc = $cmd.Source }
+            }
+          }
+
+          if (-not $iscc) {
+            Write-Error "Failed to locate Inno Setup compiler (ISCC.exe)."
+            exit 1
+          }
+
+          Write-Host "Compiling installer/BoughByte.iss with $iscc (version $version)"
+          & $iscc "/DMyAppVersion=$version" "installer\BoughByte.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if (-not (Test-Path "target/installer/BoughByte-Setup-windows-x86_64.exe")) {
+            Write-Error "Expected installer target/installer/BoughByte-Setup-windows-x86_64.exe was not found."
+            exit 1
+          }
+
       - name: Package release assets & generate SHA256SUMS.txt
         if: steps.check.outputs.should_release == 'true'
         shell: pwsh
@@ -106,9 +152,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           New-Item -ItemType Directory -Force -Path dist/zip_stage | Out-Null
 
+          $setupName = "BoughByte-Setup-windows-x86_64.exe"
           $exeName = "boughbyte-windows-x86_64.exe"
           $zipName = "boughbyte-windows-x86_64.zip"
 
+          Copy-Item "target/installer/$setupName" "dist/$setupName" -Force
           Copy-Item "target/release/boughbyte.exe" "dist/$exeName" -Force
           Copy-Item "target/release/boughbyte.exe" "dist/zip_stage/boughbyte.exe" -Force
           if (Test-Path "LICENSE") { Copy-Item "LICENSE" "dist/zip_stage/LICENSE" -Force }
@@ -117,10 +165,11 @@ jobs:
           Compress-Archive -Path "dist/zip_stage/*" -DestinationPath "dist/$zipName" -Force
           Remove-Item -Recurse -Force "dist/zip_stage"
 
+          $setupHash = (Get-FileHash -Path "dist/$setupName" -Algorithm SHA256).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash -Path "dist/$exeName" -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -Path "dist/$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
 
-          $checksums = "$exeHash  $exeName`n$zipHash  $zipName`n"
+          $checksums = "$setupHash  $setupName`n$exeHash  $exeName`n$zipHash  $zipName`n"
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), $checksums, $utf8NoBom)
 
@@ -146,6 +195,7 @@ jobs:
           }
 
           $argsList += @(
+            "dist/BoughByte-Setup-windows-x86_64.exe",
             "dist/boughbyte-windows-x86_64.exe",
             "dist/boughbyte-windows-x86_64.zip",
             "dist/SHA256SUMS.txt"
