@@ -414,10 +414,16 @@ where
             }
         }
 
-        master.files_scanned.store(total_files, Ordering::Relaxed);
-        master.dirs_scanned.store(total_dirs, Ordering::Relaxed);
-        master.bytes_scanned.store(total_bytes, Ordering::Relaxed);
-        master.errors_count.store(total_errors, Ordering::Relaxed);
+        master
+            .files_scanned
+            .fetch_max(total_files, Ordering::Relaxed);
+        master.dirs_scanned.fetch_max(total_dirs, Ordering::Relaxed);
+        master
+            .bytes_scanned
+            .fetch_max(total_bytes, Ordering::Relaxed);
+        master
+            .errors_count
+            .fetch_max(total_errors, Ordering::Relaxed);
         if !active_path.is_empty() {
             master.set_current_path(active_path);
         }

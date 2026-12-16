@@ -414,6 +414,9 @@ struct AnimatedCounters {
     files: f64,
     dirs: f64,
     bytes: f64,
+    max_files: u64,
+    max_dirs: u64,
+    max_bytes: u64,
     animating: bool,
     settle_elapsed: f32,
 }
@@ -423,6 +426,9 @@ impl AnimatedCounters {
         self.files = 0.0;
         self.dirs = 0.0;
         self.bytes = 0.0;
+        self.max_files = 0;
+        self.max_dirs = 0;
+        self.max_bytes = 0;
         self.animating = false;
         self.settle_elapsed = 0.0;
     }
@@ -439,27 +445,40 @@ impl AnimatedCounters {
         dt: f32,
         is_scanning: bool,
     ) -> (u64, u64, u64) {
+        let dt = dt.clamp(0.001, 0.033);
         if is_scanning {
             self.settle_elapsed = 0.0;
+            self.max_files = self.max_files.max(target_files);
+            self.max_dirs = self.max_dirs.max(target_dirs);
+            self.max_bytes = self.max_bytes.max(target_bytes);
         } else {
             self.settle_elapsed = (self.settle_elapsed + dt).min(1.0);
         }
 
-        if !is_scanning && self.settle_elapsed >= 0.28 {
+        if !is_scanning && self.settle_elapsed >= 0.25 {
             self.files = target_files as f64;
             self.dirs = target_dirs as f64;
             self.bytes = target_bytes as f64;
+            self.max_files = target_files;
+            self.max_dirs = target_dirs;
+            self.max_bytes = target_bytes;
             self.animating = false;
             return (target_files, target_dirs, target_bytes);
         }
 
-        let rate = if is_scanning { 18.0_f64 } else { 22.0_f64 };
+        let (eff_files, eff_dirs, eff_bytes) = if is_scanning {
+            (self.max_files, self.max_dirs, self.max_bytes)
+        } else {
+            (target_files, target_dirs, target_bytes)
+        };
+
+        let rate = if is_scanning { 7.5_f64 } else { 22.0_f64 };
         let alpha = 1.0 - (-rate * dt as f64).exp();
 
         let mut moving = false;
-        moving |= smooth_counter(&mut self.files, target_files, alpha, false, is_scanning);
-        moving |= smooth_counter(&mut self.dirs, target_dirs, alpha, false, is_scanning);
-        moving |= smooth_counter(&mut self.bytes, target_bytes, alpha, true, is_scanning);
+        moving |= smooth_counter(&mut self.files, eff_files, alpha, false, is_scanning);
+        moving |= smooth_counter(&mut self.dirs, eff_dirs, alpha, false, is_scanning);
+        moving |= smooth_counter(&mut self.bytes, eff_bytes, alpha, true, is_scanning);
         self.animating = moving;
 
         (
@@ -477,7 +496,8 @@ fn smooth_counter(
     is_bytes: bool,
     is_scanning: bool,
 ) -> bool {
-    let t = target as f64;
+    let raw_t = target as f64;
+    let t = if is_scanning { raw_t.max(*cur) } else { raw_t };
     let snap_tol = if is_bytes && !is_scanning {
         (t * 0.0005).max(1.0)
     } else {
@@ -546,6 +566,7 @@ pub struct BoughByteApp {
 
     tree_view: TreeViewState,
     treemap: TreemapView,
+    last_treemap_partial_update: Instant,
     right_tab: RightTab,
     filter_text: String,
 
@@ -623,6 +644,9 @@ impl BoughByteApp {
             animated_counters: AnimatedCounters::default(),
             tree_view,
             treemap: TreemapView::default(),
+            last_treemap_partial_update: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
             right_tab: initial_right_tab,
             filter_text: String::new(),
             context_menu_rx: None,
@@ -915,9 +939,11 @@ impl BoughByteApp {
             self.pending_select_path = None;
         }
 
+        cached_tree.stats.is_partial = false;
         let old = self.tree.replace(cached_tree);
         drop_tree_async(old);
         self.tree_gen = self.tree_gen.wrapping_add(1);
+        self.last_treemap_partial_update = Instant::now();
         self.tree_view.mark_dirty();
     }
 
@@ -996,6 +1022,8 @@ impl BoughByteApp {
         }
 
         let save_cache = self.settings.enable_scan_cache;
+        let has_complete_tree_on_screen =
+            same_root && self.tree.as_ref().is_some_and(|t| !t.stats.is_partial);
         let needs_baseline = self
             .baseline
             .as_ref()
@@ -1015,6 +1043,7 @@ impl BoughByteApp {
         std::thread::spawn(move || {
             let mut want_baseline = needs_baseline;
             let mut drives_thread = cached_drives;
+            let mut suppress_partial_snapshots = has_complete_tree_on_screen;
 
             if !force_full_scan
                 && save_cache
@@ -1040,6 +1069,7 @@ impl BoughByteApp {
                         baseline: base,
                         has_checkpoints: true,
                     });
+                    suppress_partial_snapshots = true;
                     if progress_thread.is_cancelled() {
                         return;
                     }
@@ -1081,6 +1111,7 @@ impl BoughByteApp {
                         baseline: base,
                         has_checkpoints: false,
                     });
+                    suppress_partial_snapshots = true;
                     want_baseline = false;
                 }
             }
@@ -1104,7 +1135,7 @@ impl BoughByteApp {
                 &drives_thread,
                 progress_thread,
                 move |mut snap| {
-                    if progress_snap.is_cancelled() {
+                    if progress_snap.is_cancelled() || suppress_partial_snapshots {
                         return;
                     }
                     snap.sort_children(sort_col, sort_dir);
@@ -1237,6 +1268,8 @@ impl BoughByteApp {
         }
 
         let save_cache = self.settings.enable_scan_cache;
+        let has_complete_tree_on_screen =
+            same_root && self.tree.as_ref().is_some_and(|t| !t.stats.is_partial);
         let needs_baseline = self
             .baseline
             .as_ref()
@@ -1254,6 +1287,7 @@ impl BoughByteApp {
 
         std::thread::spawn(move || {
             let mut want_baseline = needs_baseline;
+            let mut suppress_partial_snapshots = has_complete_tree_on_screen;
 
             if !force_full_scan
                 && save_cache
@@ -1279,6 +1313,7 @@ impl BoughByteApp {
                         baseline: base,
                         has_checkpoints: true,
                     });
+                    suppress_partial_snapshots = true;
                     if progress_thread.is_cancelled() {
                         return;
                     }
@@ -1320,6 +1355,7 @@ impl BoughByteApp {
                         baseline: base,
                         has_checkpoints: false,
                     });
+                    suppress_partial_snapshots = true;
                     want_baseline = false;
                 }
             }
@@ -1336,7 +1372,7 @@ impl BoughByteApp {
                 Vec::new()
             };
             let res = scanner::scan_path_streaming(&scan_root, progress_thread, move |mut snap| {
-                if progress_snap.is_cancelled() {
+                if progress_snap.is_cancelled() || suppress_partial_snapshots {
                     return;
                 }
                 snap.sort_children(sort_col, sort_dir);
@@ -1430,22 +1466,44 @@ impl BoughByteApp {
                 (tree_state, treemap_path)
             });
 
+        let is_partial = tree.stats.is_partial && !is_final;
+        let should_update_treemap = if is_partial {
+            let now = Instant::now();
+            if is_first_snapshot
+                || now.duration_since(self.last_treemap_partial_update)
+                    >= Duration::from_millis(350)
+            {
+                self.last_treemap_partial_update = now;
+                true
+            } else {
+                false
+            }
+        } else {
+            self.last_treemap_partial_update = Instant::now();
+            true
+        };
+
+        let mut bumped_treemap = false;
         if let Some((tree_state, treemap_path)) = prev_state {
             self.tree_view.restore_path_state(&tree, &tree_state);
             if is_first_snapshot {
                 self.tree_view.expanded.insert(tree.root);
             }
-            let next_tm_root = treemap_path
-                .as_deref()
-                .and_then(|segs| find_node_by_rel_path(&tree, segs))
-                .filter(|&id| tree.get(id).is_some_and(|n| n.is_dir))
-                .unwrap_or(tree.root);
-            self.treemap.root_id = Some(next_tm_root);
-            self.treemap.invalidate();
+            if should_update_treemap {
+                let next_tm_root = treemap_path
+                    .as_deref()
+                    .and_then(|segs| find_node_by_rel_path(&tree, segs))
+                    .filter(|&id| tree.get(id).is_some_and(|n| n.is_dir))
+                    .unwrap_or(tree.root);
+                self.treemap.root_id = Some(next_tm_root);
+                self.treemap.invalidate();
+                bumped_treemap = true;
+            }
         } else {
             let root = tree.root;
             self.tree_view.reset_for_tree(&tree);
             self.treemap.reset(root);
+            bumped_treemap = true;
         }
 
         // If launched on a single file (e.g. Explorer "Scan with BoughByte"), select & highlight it
@@ -1463,6 +1521,7 @@ impl BoughByteApp {
                 );
                 if let Some(parent_id) = tree.get(nid).and_then(|n| n.parent) {
                     self.treemap.set_root(parent_id);
+                    bumped_treemap = true;
                 }
                 self.pending_select_path = None;
             } else if is_final {
@@ -1472,7 +1531,9 @@ impl BoughByteApp {
 
         let old = self.tree.replace(tree);
         drop_tree_async(old);
-        self.tree_gen = self.tree_gen.wrapping_add(1);
+        if bumped_treemap {
+            self.tree_gen = self.tree_gen.wrapping_add(1);
+        }
         self.tree_view.mark_dirty();
         self.tree_view.wake_animations();
 
@@ -1723,10 +1784,20 @@ impl BoughByteApp {
                 }
             }
         } else if let Some((snap, sorted_by)) = latest_snapshot {
-            if let Some(ref mut act) = self.active_scan {
-                act.first_snapshot_applied = true;
+            // Never overwrite an already-visible complete/cached tree with an intermediate partial
+            // snapshot during background refresh; wait cleanly for `Finished` to swap in exact truth.
+            let preserve_existing = matches!(
+                self.cache_status,
+                CacheStatus::RefreshingInBackground | CacheStatus::CheckingChanges
+            ) || self.tree.as_ref().is_some_and(|t| !t.stats.is_partial);
+            if preserve_existing {
+                drop_tree_async(Some(snap));
+            } else {
+                if let Some(ref mut act) = self.active_scan {
+                    act.first_snapshot_applied = true;
+                }
+                self.apply_incoming_tree(snap, sorted_by, false, is_first);
             }
-            self.apply_incoming_tree(snap, sorted_by, false, is_first);
         } else if disconnected {
             self.active_scan = None;
         }
@@ -2424,7 +2495,7 @@ impl eframe::App for BoughByteApp {
         self.track_window_size(ctx);
         self.flush_debounced_settings();
 
-        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.033);
 
         let palette = if self.theme_applied != Some(self.settings.theme) {
             self.theme_applied = Some(self.settings.theme);
@@ -2836,6 +2907,7 @@ impl eframe::App for BoughByteApp {
                         .filter(|b| active_target_key.as_deref() == Some(b.target_key.as_str()))
                         .map(|b| &b.node_allocated);
                     if let Some(ref tree) = self.tree {
+                        let tree_streaming = is_scanning && tree.stats.is_partial;
                         tree_action = self.tree_view.show(
                             &mut left_ui,
                             tree,
@@ -2847,7 +2919,7 @@ impl eframe::App for BoughByteApp {
                             &mut self.settings.column_widths,
                             &self.filter_text,
                             dt,
-                            is_scanning,
+                            tree_streaming,
                         );
                     }
                     return;
@@ -2942,6 +3014,7 @@ impl eframe::App for BoughByteApp {
                     .filter(|b| active_target_key.as_deref() == Some(b.target_key.as_str()))
                     .map(|b| &b.node_allocated);
                 if let Some(ref tree) = self.tree {
+                    let tree_streaming = is_scanning && tree.stats.is_partial;
                     tree_action = self.tree_view.show(
                         &mut left_ui,
                         tree,
@@ -2953,7 +3026,7 @@ impl eframe::App for BoughByteApp {
                         &mut self.settings.column_widths,
                         &self.filter_text,
                         dt,
-                        is_scanning,
+                        tree_streaming,
                     );
                 }
 
@@ -3536,16 +3609,30 @@ mod tests {
         assert!(c.is_animating());
 
         // Subsequent frames climb monotonically
-        let (f2, _, b2) = c.step(10_000, 500, 1_000_000_000, 1.0 / 60.0, true);
+        let (f2, d2, b2) = c.step(10_000, 500, 1_000_000_000, 1.0 / 60.0, true);
         assert!(f2 > f1 && f2 < 10_000);
+        assert!(d2 > d1 && d2 < 500);
         assert!(b2 > b1 && b2 < 1_000_000_000);
 
-        // Once scanning finishes, settles to exact final targets within ~0.3s and stops animating
+        // Even if raw progress temporarily drops to 0 mid-scan (e.g. MFT->Win32 fallback),
+        // monotonic high-water floor guarantees counters NEVER drop backwards!
+        let (f3, d3, b3) = c.step(0, 0, 0, 1.0 / 60.0, true);
+        assert!(f3 >= f2, "files dropped backwards: {f2} -> {f3}");
+        assert!(d3 >= d2, "dirs dropped backwards: {d2} -> {d3}");
+        assert!(b3 >= b2, "bytes dropped backwards: {b2} -> {b3}");
+
+        // Even a smaller non-zero dip mid-scan never decreases displayed values
+        let (f4, d4, b4) = c.step(100, 5, 50_000, 1.0 / 60.0, true);
+        assert!(f4 >= f3, "files dropped backwards: {f3} -> {f4}");
+        assert!(d4 >= d3, "dirs dropped backwards: {d3} -> {d4}");
+        assert!(b4 >= b3, "bytes dropped backwards: {b3} -> {b4}");
+
+        // Once scanning finishes, settles to exact final targets (even if lower than peak) within 0.25s and stops animating
         let mut last = (0, 0, 0);
-        for _ in 0..20 {
-            last = c.step(10_000, 500, 1_000_000_000, 1.0 / 60.0, false);
+        for _ in 0..16 {
+            last = c.step(9_800, 490, 950_000_000, 1.0 / 60.0, false);
         }
-        assert_eq!(last, (10_000, 500, 1_000_000_000));
+        assert_eq!(last, (9_800, 490, 950_000_000));
         assert!(!c.is_animating());
     }
 

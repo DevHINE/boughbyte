@@ -1069,12 +1069,13 @@ where
                                 parse_mft_record(slot, sub_base_id + i as u64, sector_size, false);
                             if let Some(ref parsed) = parsed_opt
                                 && parsed.base_record_ref == 0
+                                && parsed.record_num >= 16
                             {
                                 if parsed.is_dir {
                                     local_dirs += 1;
                                 } else {
                                     local_files += 1;
-                                    local_bytes = local_bytes.saturating_add(parsed.size);
+                                    local_bytes = local_bytes.saturating_add(parsed.allocated);
                                 }
                             }
                             out.push(parsed_opt);

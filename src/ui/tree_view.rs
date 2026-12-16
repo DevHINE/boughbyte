@@ -727,6 +727,7 @@ impl TreeViewState {
     ) -> TreeAction {
         self.ensure_flattened(tree, filter_text, display_mode);
 
+        let dt = dt.clamp(0.001, 0.033);
         self.anim_frame = self.anim_frame.wrapping_add(1);
         self.anim_active = false;
         if is_scanning {
@@ -734,8 +735,8 @@ impl TreeViewState {
         } else {
             self.settle_elapsed = (self.settle_elapsed + dt).min(1.0);
         }
-        let force_snap = !is_scanning && self.settle_elapsed >= 0.28;
-        let rate = if is_scanning { 18.0_f64 } else { 22.0_f64 };
+        let force_snap = !is_scanning && self.settle_elapsed >= 0.25;
+        let rate = if is_scanning { 7.5_f64 } else { 22.0_f64 };
         let alpha = 1.0 - (-rate * dt as f64).exp();
 
         let mut action = TreeAction::None;
@@ -808,8 +809,9 @@ impl TreeViewState {
             }
         });
 
-        // Keep row animation cache bounded when user scrolls across huge trees
-        if self.row_anims.len() > 2048 {
+        // Keep row animation cache bounded when user scrolls across huge trees, but never
+        // aggressively evict keys mid-scan so rows never reset back to 0 during streaming.
+        if !is_scanning && self.row_anims.len() > 2048 {
             let cur_frame = self.anim_frame;
             self.row_anims
                 .retain(|_, v| cur_frame.saturating_sub(v.last_frame) <= 180);
@@ -1744,7 +1746,8 @@ fn smooth_metric(
     is_bytes: bool,
     is_scanning: bool,
 ) -> bool {
-    let t = target as f64;
+    let raw_t = target as f64;
+    let t = if is_scanning { raw_t.max(*cur) } else { raw_t };
     let snap_tol = if is_bytes && !is_scanning {
         (t * 0.0005).max(1.0)
     } else {
@@ -2504,7 +2507,8 @@ mod tests {
     fn row_animations_glide_smoothly_during_scan_and_settle_after() {
         let mut tree = ScanTree::new(PathBuf::from(r"C:\Root"), ScanStats::default());
         let dir = tree.add_node(0, make_dir("Projects"));
-        let _file = tree.add_node(dir, make_file("archive.zip", 100_000));
+        let sub = tree.add_node(dir, make_dir("Sub"));
+        let _file = tree.add_node(sub, make_file("archive.zip", 100_000));
         tree.recompute_aggregates();
 
         let mut view = TreeViewState::default();
@@ -2513,7 +2517,7 @@ mod tests {
 
         let row = view.rows[1]; // "Projects"
         let dt = 1.0 / 60.0_f32;
-        let alpha_scan = 1.0 - (-18.0_f64 * dt as f64).exp();
+        let alpha_scan = 1.0 - (-7.5_f64 * dt as f64).exp();
 
         // First live frame smoothly starts climbing from 0 instead of jumping straight to 100_000
         let m1 = view.step_row_animation(&tree, row, alpha_scan, true, false);
@@ -2521,16 +2525,71 @@ mod tests {
         assert!(m1.pct > 0.0 && m1.pct < 1.0, "m1.pct={}", m1.pct);
         assert!(view.is_animating());
 
-        // Second frame climbs higher
-        let m2 = view.step_row_animation(&tree, row, alpha_scan, true, false);
-        assert!(m2.size > m1.size && m2.size < 100_000);
-        assert!(m2.pct > m1.pct);
+        // Climb several frames so size/allocated/file_count/folder_count are all > 0
+        let mut prev = m1;
+        for _ in 0..10 {
+            let cur = view.step_row_animation(&tree, row, alpha_scan, true, false);
+            assert!(cur.size >= prev.size);
+            assert!(cur.allocated >= prev.allocated);
+            assert!(cur.file_count >= prev.file_count);
+            assert!(cur.folder_count >= prev.folder_count);
+            prev = cur;
+        }
+        assert!(prev.size > m1.size && prev.size < 100_000);
+        assert!(prev.allocated > m1.allocated && prev.allocated < 100_000);
 
-        // Once scan finishes and settles (force_snap after ~0.28s), snaps cleanly to exact final values
+        // Now simulate a partial snapshot where Projects temporarily reports smaller metrics (0)
+        // while still scanning -> AnimatedRowValues MUST NEVER decrease any metric mid-scan!
+        let mut dipped_tree = ScanTree::new(PathBuf::from(r"C:\Root"), ScanStats::default());
+        let _dipped_dir = dipped_tree.add_node(0, make_dir("Projects"));
+        dipped_tree.recompute_aggregates();
+        view.dirty = true;
+        view.ensure_flattened(&dipped_tree, "", DisplayMode::Allocated);
+        let dipped_row = view.rows[1];
+
+        let m_dip = view.step_row_animation(&dipped_tree, dipped_row, alpha_scan, true, false);
+        assert!(
+            m_dip.size >= prev.size,
+            "size dipped mid-scan: {} -> {}",
+            prev.size,
+            m_dip.size
+        );
+        assert!(
+            m_dip.allocated >= prev.allocated,
+            "allocated dipped mid-scan: {} -> {}",
+            prev.allocated,
+            m_dip.allocated
+        );
+        assert!(
+            m_dip.file_count >= prev.file_count,
+            "file_count dipped mid-scan: {} -> {}",
+            prev.file_count,
+            m_dip.file_count
+        );
+        assert!(
+            m_dip.folder_count >= prev.folder_count,
+            "folder_count dipped mid-scan: {} -> {}",
+            prev.folder_count,
+            m_dip.folder_count
+        );
+
+        // Once scan finishes (!is_scanning) and settles, snaps cleanly to exact final truth
+        // (even if the exact final value is lower than the mid-scan animated value)
+        let mut final_tree = ScanTree::new(PathBuf::from(r"C:\Root"), ScanStats::default());
+        let fdir = final_tree.add_node(0, make_dir("Projects"));
+        let _ffile = final_tree.add_node(fdir, make_file("final.bin", 42_000));
+        final_tree.recompute_aggregates();
+        view.dirty = true;
+        view.ensure_flattened(&final_tree, "", DisplayMode::Allocated);
+        let final_row = view.rows[1];
+
         view.anim_active = false;
-        let m_final = view.step_row_animation(&tree, row, alpha_scan, false, true);
-        assert_eq!(m_final.size, 100_000);
+        let alpha_settle = 1.0 - (-22.0_f64 * dt as f64).exp();
+        let m_final = view.step_row_animation(&final_tree, final_row, alpha_settle, false, true);
+        assert_eq!(m_final.size, 42_000);
+        assert_eq!(m_final.allocated, 42_000);
         assert_eq!(m_final.file_count, 1);
+        assert_eq!(m_final.folder_count, 0);
         assert!((m_final.pct - 1.0).abs() < 1e-4);
         assert!(!view.is_animating());
     }
