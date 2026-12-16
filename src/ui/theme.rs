@@ -10,15 +10,6 @@ pub enum ThemeMode {
     Light,
 }
 
-impl ThemeMode {
-    pub fn toggle(self) -> Self {
-        match self {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileCategory {
     Folder,
@@ -298,50 +289,51 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     visuals.selection.bg_fill = p.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
 
-    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(10);
     visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-    visuals.menu_corner_radius = CornerRadius::same(6);
+    visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.popup_shadow = egui::epaint::Shadow {
-        offset: [0, 4],
-        blur: 14,
+        offset: [0, 6],
+        blur: 18,
         spread: 0,
-        color: Color32::from_black_alpha(if mode == ThemeMode::Dark { 110 } else { 36 }),
+        color: Color32::from_black_alpha(if mode == ThemeMode::Dark { 135 } else { 42 }),
     };
 
     visuals.widgets.noninteractive.bg_fill = p.bg_panel;
     visuals.widgets.noninteractive.weak_bg_fill = p.bg_panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(5);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.inactive.bg_fill = p.bg_elevated;
     visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.hovered.bg_fill = p.bg_row_hover;
     visuals.widgets.hovered.weak_bg_fill = p.bg_row_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.active.bg_fill = p.accent_soft;
     visuals.widgets.active.weak_bg_fill = p.accent_soft;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.open.bg_fill = p.bg_row_hover;
     visuals.widgets.open.weak_bg_fill = p.bg_row_hover;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.open.corner_radius = CornerRadius::same(5);
+    visuals.widgets.open.corner_radius = CornerRadius::same(6);
 
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(6.0, 4.0);
-    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    style.spacing.button_padding = Vec2::new(9.0, 4.5);
+    style.spacing.menu_margin = egui::Margin::same(8);
     style.spacing.interact_size = Vec2::new(28.0, 24.0);
     style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.bar_inner_margin = 3.0;
@@ -485,47 +477,85 @@ pub fn draw_files_group_icon(painter: &Painter, rect: Rect, color: Color32, bord
     );
 }
 
-/// Crisp shield icon for UAC elevation button.
+/// Crisp shield icon for UAC elevation button and startup prompt.
 pub fn draw_shield_icon(painter: &Painter, center: Pos2, color: Color32) {
+    draw_shield_icon_sized(painter, center, 1.0, color);
+}
+
+/// Scalable crisp shield icon (`scale = 1.0` gives ~10x12 px).
+pub fn draw_shield_icon_sized(painter: &Painter, center: Pos2, scale: f32, color: Color32) {
     let pts = vec![
-        Pos2::new(center.x, center.y - 6.0),
-        Pos2::new(center.x + 5.0, center.y - 3.8),
-        Pos2::new(center.x + 4.5, center.y + 1.5),
-        Pos2::new(center.x, center.y + 6.0),
-        Pos2::new(center.x - 4.5, center.y + 1.5),
-        Pos2::new(center.x - 5.0, center.y - 3.8),
+        Pos2::new(center.x, center.y - 6.0 * scale),
+        Pos2::new(center.x + 5.0 * scale, center.y - 3.8 * scale),
+        Pos2::new(center.x + 4.5 * scale, center.y + 1.5 * scale),
+        Pos2::new(center.x, center.y + 6.0 * scale),
+        Pos2::new(center.x - 4.5 * scale, center.y + 1.5 * scale),
+        Pos2::new(center.x - 5.0 * scale, center.y - 3.8 * scale),
     ];
     painter.add(egui::Shape::convex_polygon(
         pts,
         color.gamma_multiply(0.22),
-        Stroke::new(1.3_f32, color),
+        Stroke::new(1.3_f32 * scale.clamp(1.0, 1.6), color),
     ));
 }
 
-/// Crisp sun / moon vector icon for theme switcher.
-pub fn draw_theme_icon(painter: &Painter, center: Pos2, mode: ThemeMode, color: Color32) {
-    match mode {
-        ThemeMode::Dark => {
-            // Sun (click to switch to Light)
-            painter.circle_stroke(center, 3.2, Stroke::new(1.3_f32, color));
-            for i in 0..8 {
-                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let (s, c) = angle.sin_cos();
-                let p1 = Pos2::new(center.x + c * 4.8, center.y + s * 4.8);
-                let p2 = Pos2::new(center.x + c * 6.4, center.y + s * 6.4);
-                painter.line_segment([p1, p2], Stroke::new(1.2_f32, color));
-            }
-        }
-        ThemeMode::Light => {
-            // Crescent moon (click to switch to Dark)
-            painter.circle_filled(center, 5.2, color);
-            painter.circle_filled(
-                Pos2::new(center.x + 2.4, center.y - 1.8),
-                4.4,
-                Color32::from_rgb(249, 250, 252),
-            );
-        }
+/// Crisp vector close (`x`) icon centered inside `center`.
+pub fn draw_close_icon(painter: &Painter, center: Pos2, half_extent: f32, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - half_extent, center.y - half_extent),
+            Pos2::new(center.x + half_extent, center.y + half_extent),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + half_extent, center.y - half_extent),
+            Pos2::new(center.x - half_extent, center.y + half_extent),
+        ],
+        stroke,
+    );
+}
+
+/// Crisp 2px animated indeterminate progress bar for live streaming scans.
+pub fn draw_animated_scan_bar(
+    painter: &Painter,
+    rect: Rect,
+    time_secs: f64,
+    accent: Color32,
+    track: Color32,
+) {
+    painter.rect_filled(rect, CornerRadius::ZERO, track);
+    let w = rect.width();
+    if w <= 2.0 {
+        return;
     }
+    // Smooth eased sweep cycle (1.45s period)
+    let period = 1.45;
+    let phase = ((time_secs % period) / period) as f32;
+    let eased = phase * phase * (3.0 - 2.0 * phase);
+    let seg_w = (w * 0.28).clamp(48.0, 220.0);
+    let start_x = rect.left() - seg_w + (w + seg_w) * eased;
+    let x0 = start_x.max(rect.left());
+    let x1 = (start_x + seg_w).min(rect.right());
+    if x1 > x0 {
+        let glow_rect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+        painter.rect_filled(glow_rect, CornerRadius::same(1), accent);
+    }
+}
+
+/// Crisp tiny magnifying glass icon for search/filter inputs.
+pub fn draw_search_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let lens_center = Pos2::new(center.x - 1.5, center.y - 1.5);
+    painter.circle_stroke(lens_center, 3.6, Stroke::new(1.3_f32, color));
+    painter.line_segment(
+        [
+            Pos2::new(lens_center.x + 2.6, lens_center.y + 2.6),
+            Pos2::new(center.x + 4.5, center.y + 4.5),
+        ],
+        Stroke::new(1.4_f32, color),
+    );
 }
 
 /// Compact sort caret (up / down triangle).

@@ -10,22 +10,56 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::Path;
 
-const ROW_HEIGHT: f32 = 24.0;
-const HEADER_HEIGHT: f32 = 26.0;
+const ROW_HEIGHT: f32 = 25.0;
+const HEADER_HEIGHT: f32 = 28.0;
 const INDENT_STEP: f32 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisibleColumns {
+    pub size: bool,
+    pub allocated: bool,
+    pub percent: bool,
+    pub files: bool,
+    pub folders: bool,
+    pub modified: bool,
+}
+
+impl Default for VisibleColumns {
+    fn default() -> Self {
+        Self {
+            size: true,
+            allocated: true,
+            percent: true,
+            files: true,
+            folders: true,
+            modified: true,
+        }
+    }
+}
+
+/// Captures expanded/selected nodes by relative path segments so live streaming
+/// snapshots seamlessly preserve user state even if arena NodeIds shift.
+#[derive(Debug, Default)]
+pub struct TreePathState {
+    pub expanded: Vec<Vec<String>>,
+    pub expanded_file_groups: Vec<Vec<String>>,
+    pub selected: Option<Vec<String>>,
+}
 
 #[derive(Debug, Clone)]
 pub enum TreeAction {
     None,
     Select(NodeId),
     OpenInExplorer(NodeId),
-    CopyFullPath(NodeId),
-    ShowProperties(NodeId),
-    RescanFolder(NodeId),
-    RequestRecycleBin(NodeId),
     DrillDownTreemap(NodeId),
+    ShowNativeContextMenu(NodeId),
+    RescanAllDisks,
+    ExpandAll,
     SortChanged(SortColumn, SortDir),
 }
 
@@ -92,6 +126,49 @@ impl TreeViewState {
         self.scroll_to_row = Some(0);
     }
 
+    pub fn capture_path_state(&self, tree: &ScanTree) -> TreePathState {
+        TreePathState {
+            expanded: self
+                .expanded
+                .iter()
+                .filter_map(|&id| rel_path_segments(tree, id))
+                .collect(),
+            expanded_file_groups: self
+                .expanded_file_groups
+                .iter()
+                .filter_map(|&id| rel_path_segments(tree, id))
+                .collect(),
+            selected: self.selected.and_then(|id| rel_path_segments(tree, id)),
+        }
+    }
+
+    pub fn restore_path_state(&mut self, tree: &ScanTree, state: &TreePathState) {
+        self.expanded.clear();
+        self.expanded_file_groups.clear();
+
+        for segs in &state.expanded {
+            if let Some(id) = find_node_by_rel_path(tree, segs) {
+                self.expanded.insert(id);
+            }
+        }
+        if self.expanded.is_empty() {
+            self.expanded.insert(tree.root);
+        }
+
+        for segs in &state.expanded_file_groups {
+            if let Some(id) = find_node_by_rel_path(tree, segs) {
+                self.expanded_file_groups.insert(id);
+            }
+        }
+
+        self.selected = state
+            .selected
+            .as_deref()
+            .and_then(|segs| find_node_by_rel_path(tree, segs))
+            .or(Some(tree.root));
+        self.dirty = true;
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -119,6 +196,7 @@ impl TreeViewState {
         self.dirty = true;
     }
 
+    #[allow(dead_code)]
     pub fn expand_subtree(&mut self, tree: &ScanTree, start: NodeId) {
         let mut stack = vec![start];
         while let Some(id) = stack.pop() {
@@ -137,6 +215,7 @@ impl TreeViewState {
         self.dirty = true;
     }
 
+    #[allow(dead_code)]
     pub fn collapse_subtree(&mut self, tree: &ScanTree, start: NodeId) {
         let mut stack = vec![start];
         while let Some(id) = stack.pop() {
@@ -426,6 +505,7 @@ impl TreeViewState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -433,6 +513,7 @@ impl TreeViewState {
         palette: &Palette,
         display_mode: DisplayMode,
         size_unit: SizeUnit,
+        visible_cols: VisibleColumns,
         filter_text: &str,
     ) -> TreeAction {
         self.ensure_flattened(tree, filter_text, display_mode);
@@ -448,7 +529,7 @@ impl TreeViewState {
         }
 
         let total_w = ui.available_width();
-        let cols = ColumnLayout::compute(total_w);
+        let cols = ColumnLayout::compute(total_w, visible_cols);
 
         // Sticky Column Header
         if let Some((col, dir)) = self.render_header(ui, &cols, palette, display_mode) {
@@ -471,8 +552,6 @@ impl TreeViewState {
 
         let mut toggle_expand_dir: Option<NodeId> = None;
         let mut toggle_expand_group: Option<NodeId> = None;
-        let mut expand_subtree_id: Option<NodeId> = None;
-        let mut collapse_subtree_id: Option<NodeId> = None;
 
         scroll_area.show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -489,8 +568,6 @@ impl TreeViewState {
                     size_unit,
                     &mut toggle_expand_dir,
                     &mut toggle_expand_group,
-                    &mut expand_subtree_id,
-                    &mut collapse_subtree_id,
                 );
                 if !matches!(row_action, TreeAction::None) {
                     action = row_action;
@@ -509,12 +586,6 @@ impl TreeViewState {
                 self.expanded_file_groups.insert(pid);
             }
             self.dirty = true;
-        }
-        if let Some(id) = expand_subtree_id {
-            self.expand_subtree(tree, id);
-        }
-        if let Some(id) = collapse_subtree_id {
-            self.collapse_subtree(tree, id);
         }
 
         action
@@ -788,8 +859,6 @@ impl TreeViewState {
         size_unit: SizeUnit,
         toggle_expand_dir: &mut Option<NodeId>,
         toggle_expand_group: &mut Option<NodeId>,
-        expand_subtree_id: &mut Option<NodeId>,
-        collapse_subtree_id: &mut Option<NodeId>,
     ) -> TreeAction {
         let mut action = TreeAction::None;
         let (row_rect, resp) =
@@ -1105,55 +1174,49 @@ impl TreeViewState {
             }
         }
 
-        // Right-Click Context Menu
-        if let FlatRowKind::Node(id) = row.kind {
-            let node = &tree.nodes[id];
-            let is_dir = node.is_dir;
-            let is_root = id == tree.root;
-            resp.context_menu(|ui| {
-                ui.set_min_width(175.0);
-                if ui.button("Open in Explorer").clicked() {
-                    action = TreeAction::OpenInExplorer(id);
-                    ui.close_menu();
-                }
-                if ui.button("Copy Full Path").clicked() {
-                    action = TreeAction::CopyFullPath(id);
-                    ui.close_menu();
-                }
-                if ui.button("Properties").clicked() {
-                    action = TreeAction::ShowProperties(id);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if is_dir && ui.button("Rescan Folder").clicked() {
-                    action = TreeAction::RescanFolder(id);
-                    ui.close_menu();
-                }
-                if is_dir && ui.button("Focus in Treemap").clicked() {
-                    action = TreeAction::DrillDownTreemap(id);
-                    ui.close_menu();
-                }
-                if is_dir {
-                    if ui.button("Expand Subtree").clicked() {
-                        *expand_subtree_id = Some(id);
+        // Right-Click Context Menu:
+        // - Virtual "This PC" root gets a clean minimal egui menu (never sent to Win32 Shell).
+        // - Real filesystem files/folders (including drives inside All Disks) open the real native Windows Explorer menu!
+        // - Virtual `[N Files]` group rows open a lightweight egui menu.
+        match row.kind {
+            FlatRowKind::Node(id) if tree.is_virtual_node(id) => {
+                resp.context_menu(|ui| {
+                    ui.set_min_width(165.0);
+                    if ui.button("Rescan All Disks").clicked() {
+                        action = TreeAction::RescanAllDisks;
                         ui.close_menu();
                     }
-                    if ui.button("Collapse Subtree").clicked() {
-                        *collapse_subtree_id = Some(id);
+                    if ui.button("Expand All").clicked() {
+                        action = TreeAction::ExpandAll;
                         ui.close_menu();
                     }
+                });
+            }
+            FlatRowKind::Node(id) => {
+                if resp.secondary_clicked() {
+                    self.selected = Some(id);
+                    action = TreeAction::ShowNativeContextMenu(id);
                 }
-                if !is_root {
-                    ui.separator();
-                    if ui
-                        .button(RichText::new("Move to Recycle Bin...").color(palette.danger))
-                        .clicked()
-                    {
-                        action = TreeAction::RequestRecycleBin(id);
+            }
+            FlatRowKind::VirtualFilesGroup { parent_id, .. } => {
+                let is_exp = row.is_expanded;
+                resp.context_menu(|ui| {
+                    ui.set_min_width(175.0);
+                    let toggle_lbl = if is_exp {
+                        "Collapse Files"
+                    } else {
+                        "Expand Files"
+                    };
+                    if ui.button(toggle_lbl).clicked() {
+                        *toggle_expand_group = Some(parent_id);
                         ui.close_menu();
                     }
-                }
-            });
+                    if ui.button("Open Parent in Explorer").clicked() {
+                        action = TreeAction::OpenInExplorer(parent_id);
+                        ui.close_menu();
+                    }
+                });
+            }
         }
 
         // Subtle hover tooltip with full path & attributes if hovered on narrow name
@@ -1223,17 +1286,31 @@ struct ColumnLayout {
 }
 
 impl ColumnLayout {
-    fn compute(total_width: f32) -> Self {
-        let total_width = total_width.max(360.0);
-        let w_size = 78.0;
-        let w_alloc = 82.0;
-        let w_pct = 86.0;
-        let w_files = if total_width >= 540.0 { 64.0 } else { 0.0 };
-        let w_folders = if total_width >= 630.0 { 56.0 } else { 0.0 };
-        let w_mod = if total_width >= 740.0 { 112.0 } else { 0.0 };
+    fn compute(total_width: f32, visible: VisibleColumns) -> Self {
+        let total_width = total_width.max(320.0);
+        let min_name_w = 140.0;
+        let mut budget = (total_width - min_name_w).max(0.0);
+
+        let mut take = |enabled: bool, desired: f32| -> f32 {
+            if enabled && budget >= desired {
+                budget -= desired;
+                desired
+            } else {
+                0.0
+            }
+        };
+
+        // Allocate enabled columns in priority order so user toggles react immediately
+        // while still protecting Name readability on very narrow splits.
+        let w_alloc = take(visible.allocated, 84.0);
+        let w_size = take(visible.size, 80.0);
+        let w_pct = take(visible.percent, 88.0);
+        let w_files = take(visible.files, 64.0);
+        let w_folders = take(visible.folders, 62.0);
+        let w_mod = take(visible.modified, 136.0);
 
         let right_sum = w_size + w_alloc + w_pct + w_files + w_folders + w_mod;
-        let w_name = (total_width - right_sum).max(120.0);
+        let w_name = (total_width - right_sum).max(min_name_w);
 
         let x_name = 0.0;
         let x_size = x_name + w_name;
@@ -1260,5 +1337,184 @@ impl ColumnLayout {
             x_mod,
             w_mod,
         }
+    }
+}
+
+/// Returns path segments relative to `tree.root` (empty vec for `tree.root`).
+pub fn rel_path_segments(tree: &ScanTree, id: NodeId) -> Option<Vec<String>> {
+    if id >= tree.nodes.len() {
+        return None;
+    }
+    if id == tree.root {
+        return Some(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let mut cur = id;
+    let mut guard = 0usize;
+    while cur != tree.root && guard < 1024 {
+        guard += 1;
+        let node = tree.nodes.get(cur)?;
+        parts.push(node.name.clone());
+        cur = node.parent?;
+    }
+    if cur != tree.root {
+        return None;
+    }
+    parts.reverse();
+    Some(parts)
+}
+
+/// Resolves relative path segments back to a `NodeId` inside `tree` (case-insensitive for Windows).
+pub fn find_node_by_rel_path(tree: &ScanTree, segments: &[String]) -> Option<NodeId> {
+    let mut cur = tree.root;
+    for seg in segments {
+        let node = tree.nodes.get(cur)?;
+        let next = node.children.iter().copied().find(|&cid| {
+            tree.nodes
+                .get(cid)
+                .is_some_and(|c| c.name.eq_ignore_ascii_case(seg))
+        })?;
+        cur = next;
+    }
+    Some(cur)
+}
+
+/// Resolves an absolute filesystem path to a `NodeId` inside `tree` (used for CLI single-file target).
+pub fn find_node_by_full_path(tree: &ScanTree, target: &Path) -> Option<NodeId> {
+    if let Ok(rel) = target.strip_prefix(&tree.root_path) {
+        let segs: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => Some(os.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        return find_node_by_rel_path(tree, &segs);
+    }
+
+    // Fallback: case-insensitive string strip for Windows drive letter casing differences.
+    let root_str = tree.root_path.to_string_lossy();
+    let target_str = target.to_string_lossy();
+    let root_norm = root_str.trim_end_matches(['\\', '/']);
+    if target_str.len() >= root_norm.len()
+        && target_str[..root_norm.len()].eq_ignore_ascii_case(root_norm)
+    {
+        let rest = target_str[root_norm.len()..].trim_start_matches(['\\', '/']);
+        if rest.is_empty() {
+            return Some(tree.root);
+        }
+        let segs: Vec<String> = rest
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        return find_node_by_rel_path(tree, &segs);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boughbyte::model::{FsNode, ScanStats};
+    use std::path::PathBuf;
+
+    fn make_dir(name: &str) -> FsNode {
+        FsNode {
+            id: 0,
+            parent: None,
+            name: name.to_string(),
+            is_dir: true,
+            size: 0,
+            allocated: 0,
+            file_count: 0,
+            folder_count: 0,
+            modified: 0,
+            attributes: 0,
+            is_reparse: false,
+            is_cloud_offline: false,
+            is_compressed: false,
+            children: Vec::new(),
+        }
+    }
+
+    fn make_file(name: &str, size: u64) -> FsNode {
+        FsNode {
+            id: 0,
+            parent: None,
+            name: name.to_string(),
+            is_dir: false,
+            size,
+            allocated: size,
+            file_count: 1,
+            folder_count: 0,
+            modified: 0,
+            attributes: 0,
+            is_reparse: false,
+            is_cloud_offline: false,
+            is_compressed: false,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn path_state_preserves_expansion_and_selection_across_reindexed_trees() {
+        let mut t1 = ScanTree::new(PathBuf::from(r"C:\Root"), ScanStats::default());
+        let a1 = t1.add_node(0, make_dir("Alpha"));
+        let b1 = t1.add_node(a1, make_dir("Beta"));
+        let f1 = t1.add_node(b1, make_file("target.bin", 1024));
+
+        let mut view = TreeViewState::default();
+        view.expanded.insert(0);
+        view.expanded.insert(a1);
+        view.expanded.insert(b1);
+        view.selected = Some(f1);
+
+        let captured = view.capture_path_state(&t1);
+
+        // Build a second snapshot where extra sibling nodes shift all NodeIds!
+        let mut t2 = ScanTree::new(PathBuf::from(r"C:\Root"), ScanStats::default());
+        let _extra = t2.add_node(0, make_dir("Zeta"));
+        let a2 = t2.add_node(0, make_dir("Alpha"));
+        let _extra2 = t2.add_node(a2, make_file("other.txt", 10));
+        let b2 = t2.add_node(a2, make_dir("Beta"));
+        let f2 = t2.add_node(b2, make_file("target.bin", 2048));
+        assert_ne!(f1, f2);
+
+        view.restore_path_state(&t2, &captured);
+        assert!(view.expanded.contains(&0));
+        assert!(view.expanded.contains(&a2));
+        assert!(view.expanded.contains(&b2));
+        assert_eq!(view.selected, Some(f2));
+    }
+
+    #[test]
+    fn column_layout_respects_visible_column_toggles() {
+        let all = ColumnLayout::compute(900.0, VisibleColumns::default());
+        assert!(all.w_size > 0.0);
+        assert!(all.w_alloc > 0.0);
+        assert!(all.w_pct > 0.0);
+        assert!(all.w_files > 0.0);
+        assert!(all.w_folders > 0.0);
+        assert!(all.w_mod > 0.0);
+
+        let minimal = ColumnLayout::compute(
+            900.0,
+            VisibleColumns {
+                size: false,
+                allocated: true,
+                percent: false,
+                files: false,
+                folders: false,
+                modified: false,
+            },
+        );
+        assert_eq!(minimal.w_size, 0.0);
+        assert!(minimal.w_alloc > 0.0);
+        assert_eq!(minimal.w_pct, 0.0);
+        assert_eq!(minimal.w_files, 0.0);
+        assert_eq!(minimal.w_folders, 0.0);
+        assert_eq!(minimal.w_mod, 0.0);
+        assert!(minimal.w_name > all.w_name);
     }
 }

@@ -1,7 +1,9 @@
+use crate::ui::RightTab;
 use crate::ui::theme::{
-    Palette, ThemeMode, draw_progress_bar, draw_shield_icon, draw_theme_icon, toolbar_divider,
-    truncate_middle,
+    Palette, ThemeMode, draw_close_icon, draw_progress_bar, draw_search_icon, draw_shield_icon,
+    toolbar_divider, truncate_middle,
 };
+use crate::ui::tree_view::VisibleColumns;
 use boughbyte::model::{
     DisplayMode, DriveInfo, ProgressSnapshot, SizeUnit, format_bytes, format_count,
 };
@@ -16,75 +18,102 @@ use std::path::{Path, PathBuf};
 pub enum ToolbarAction {
     None,
     StartScan(PathBuf),
+    ScanAllDisks,
     BrowseFolder,
     RefreshScan,
     StopScan,
     RunAsAdmin,
     SetDisplayMode(DisplayMode),
     SetSizeUnit(SizeUnit),
-    ExpandToLevel(usize), // usize::MAX for All
+    ExpandToLevel(usize), // 0 = Collapse All, usize::MAX = Expand All
     ToggleGroupFiles,
+    SetShowRightPanel(bool),
+    SelectRightTab(RightTab),
+    SetVisibleColumns(VisibleColumns),
+    SetTheme(ThemeMode),
+    SetExplorerContextMenu(bool),
+    SetAlwaysRunAsAdmin(bool),
     ExportCsv,
     ExportJson,
-    ToggleTheme,
     CheckUpdates,
     ClearFilter,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct ToolbarState<'a> {
+    pub logo_tex: Option<&'a egui::TextureHandle>,
+    pub drives: &'a [DriveInfo],
+    pub current_target: Option<&'a Path>,
+    pub is_all_disks: bool,
+    pub recent_paths: &'a [String],
+    pub is_scanning: bool,
+    pub progress: Option<&'a ProgressSnapshot>,
+    pub is_elevated: bool,
+    pub display_mode: DisplayMode,
+    pub size_unit: SizeUnit,
+    pub group_files: bool,
+    pub show_right_panel: bool,
+    pub right_tab: RightTab,
+    pub visible_columns: VisibleColumns,
+    pub explorer_context_menu: bool,
+    pub always_run_as_admin: bool,
+    pub has_tree: bool,
+    pub focus_filter: bool,
+    pub theme_mode: ThemeMode,
+    pub update_status: &'a UpdateStatus,
+}
+
 pub fn show_toolbar(
     ui: &mut Ui,
     palette: &Palette,
-    drives: &[DriveInfo],
-    current_target: Option<&Path>,
-    recent_paths: &[String],
-    is_scanning: bool,
-    progress: Option<&ProgressSnapshot>,
-    is_elevated: bool,
-    display_mode: DisplayMode,
-    size_unit: SizeUnit,
-    group_files: bool,
-    has_tree: bool,
+    state: &ToolbarState<'_>,
     filter_text: &mut String,
-    focus_filter: bool,
-    theme_mode: ThemeMode,
-    update_status: &UpdateStatus,
 ) -> ToolbarAction {
     let mut action = ToolbarAction::None;
 
-    // Row 1: Primary Target Picker, Scan Controls, System Utilities
+    // Row 1: Top Header / Action Bar
     Frame::NONE
         .fill(palette.bg_toolbar)
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin::symmetric(12, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Compact brand mark
-                draw_brand_mark(ui, palette);
+                // Brand emblem + wordmark
+                draw_brand_mark(ui, state.logo_tex, palette);
                 toolbar_divider(ui, palette, 22.0);
 
-                // Drive buttons (show up to 4 inline; overflow in Drives dropdown)
-                let inline_count = drives.len().min(4);
-                for drive in &drives[..inline_count] {
-                    let is_active = current_target
-                        .map(|p| {
-                            p.to_string_lossy()
-                                .eq_ignore_ascii_case(&drive.path.to_string_lossy())
-                        })
-                        .unwrap_or(false);
+                // All Disks (This PC) chip right before individual drive chips
+                if !state.drives.is_empty()
+                    && all_disks_chip_button(ui, state.is_all_disks, state.drives.len(), palette)
+                {
+                    action = ToolbarAction::ScanAllDisks;
+                }
+
+                // Drive chips (up to 4 inline; overflow in Drives dropdown)
+                let inline_count = state.drives.len().min(4);
+                for drive in &state.drives[..inline_count] {
+                    let is_active = !state.is_all_disks
+                        && state
+                            .current_target
+                            .map(|p| {
+                                p.to_string_lossy()
+                                    .eq_ignore_ascii_case(&drive.path.to_string_lossy())
+                            })
+                            .unwrap_or(false);
                     if drive_chip_button(ui, drive, is_active, palette) {
                         action = ToolbarAction::StartScan(drive.path.clone());
                     }
                 }
 
-                if drives.len() > inline_count {
+                if state.drives.len() > inline_count {
                     ui.menu_button(
-                        RichText::new(format!("+{} Drives", drives.len() - inline_count))
-                            .size(12.0),
+                        RichText::new(format!("+{} Drives", state.drives.len() - inline_count))
+                            .size(12.0)
+                            .color(palette.text_secondary),
                         |ui| {
-                            for drive in &drives[inline_count..] {
+                            ui.set_min_width(220.0);
+                            for drive in &state.drives[inline_count..] {
                                 let label = if drive.label.is_empty() {
                                     format!(
                                         "{} ({} free / {})",
@@ -109,15 +138,16 @@ pub fn show_toolbar(
                     );
                 }
 
-                // Browse Folder...
+                // Browse...
                 let browse_btn = egui::Button::new(
                     RichText::new("Browse...")
-                        .size(12.5)
+                        .size(12.2)
                         .color(palette.text_primary),
                 )
                 .fill(palette.bg_elevated)
                 .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(CornerRadius::same(5));
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(0.0, 26.0));
                 if ui
                     .add(browse_btn)
                     .on_hover_text("Choose any folder or network path to analyze")
@@ -127,15 +157,15 @@ pub fn show_toolbar(
                 }
 
                 // Recent paths dropdown
-                if !recent_paths.is_empty() {
+                if !state.recent_paths.is_empty() {
                     ui.menu_button(
                         RichText::new("Recent")
                             .size(12.0)
                             .color(palette.text_secondary),
                         |ui| {
-                            ui.set_min_width(240.0);
-                            for path_str in recent_paths {
-                                let display = truncate_middle(path_str, 46);
+                            ui.set_min_width(260.0);
+                            for path_str in state.recent_paths {
+                                let display = truncate_middle(path_str, 48);
                                 if ui.button(display).on_hover_text(path_str).clicked() {
                                     action = ToolbarAction::StartScan(PathBuf::from(path_str));
                                     ui.close_menu();
@@ -147,8 +177,8 @@ pub fn show_toolbar(
 
                 toolbar_divider(ui, palette, 22.0);
 
-                // Scan / Refresh / Stop
-                if is_scanning {
+                // Refresh / Scan / Stop + live streaming telemetry
+                if state.is_scanning {
                     let stop_btn = egui::Button::new(
                         RichText::new("Stop")
                             .strong()
@@ -157,28 +187,33 @@ pub fn show_toolbar(
                     )
                     .fill(palette.danger)
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5));
-                    if ui.add(stop_btn).clicked() {
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(56.0, 26.0));
+                    if ui
+                        .add(stop_btn)
+                        .on_hover_text("Stop the active scan")
+                        .clicked()
+                    {
                         action = ToolbarAction::StopScan;
                     }
 
-                    ui.add_space(4.0);
-                    ui.spinner();
-                    if let Some(snap) = progress {
+                    if let Some(snap) = state.progress {
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!(
-                                "{} files  •  {}",
+                                "{} files  •  {} folders  •  {}",
                                 format_count(snap.files_scanned),
+                                format_count(snap.dirs_scanned),
                                 format_bytes(snap.bytes_scanned, SizeUnit::Auto),
                             ))
                             .monospace()
-                            .size(12.0)
+                            .size(11.5)
                             .color(palette.accent),
                         );
                     }
                 } else {
-                    let label = if has_tree { "Refresh" } else { "Scan" };
-                    let enabled = current_target.is_some();
+                    let label = if state.has_tree { "Refresh" } else { "Scan" };
+                    let enabled = state.current_target.is_some() || state.is_all_disks;
                     let scan_btn = egui::Button::new(
                         RichText::new(label)
                             .strong()
@@ -195,7 +230,8 @@ pub fn show_toolbar(
                         palette.bg_elevated
                     })
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(5));
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(66.0, 26.0));
                     if ui
                         .add_enabled(enabled, scan_btn)
                         .on_hover_text("Rescan current target (F5)")
@@ -205,37 +241,13 @@ pub fn show_toolbar(
                     }
                 }
 
-                // Right-aligned utilities: Run as Admin, Updates, Theme Toggle
+                // Right-aligned cluster (visual L->R: [View] [Run as Admin / Admin] [Updates])
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Theme toggle button
-                    let (t_rect, t_resp) =
-                        ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
-                    let t_bg = if t_resp.hovered() {
-                        palette.bg_row_hover
-                    } else {
-                        palette.bg_elevated
-                    };
-                    ui.painter().rect_filled(t_rect, CornerRadius::same(5), t_bg);
-                    ui.painter().rect_stroke(
-                        t_rect,
-                        CornerRadius::same(5),
-                        Stroke::new(1.0_f32, palette.border_subtle),
-                        StrokeKind::Inside,
-                    );
-                    draw_theme_icon(ui.painter(), t_rect.center(), theme_mode, palette.text_secondary);
-                    let theme_tip = match theme_mode {
-                        ThemeMode::Dark => "Switch to Light theme",
-                        ThemeMode::Light => "Switch to Dark theme",
-                    };
-                    if t_resp.on_hover_text(theme_tip).clicked() {
-                        action = ToolbarAction::ToggleTheme;
-                    }
-
-                    // Updates button (with accent indicator dot if update available)
-                    let has_update = matches!(update_status, UpdateStatus::Available(_));
-                    let checking = matches!(update_status, UpdateStatus::Checking);
+                    // Updates indicator
+                    let has_update = matches!(state.update_status, UpdateStatus::Available(_));
+                    let checking = matches!(state.update_status, UpdateStatus::Checking);
                     let upd_text = if checking { "Checking..." } else { "Updates" };
                     let upd_btn = egui::Button::new(
                         RichText::new(upd_text)
@@ -250,36 +262,38 @@ pub fn show_toolbar(
                     .stroke(Stroke::new(
                         1.0_f32,
                         if has_update {
-                            palette.accent.gamma_multiply(0.7)
+                            palette.accent.gamma_multiply(0.75)
                         } else {
                             palette.border_subtle
                         },
                     ))
-                    .corner_radius(CornerRadius::same(5));
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(0.0, 26.0));
                     let upd_resp = ui
                         .add_enabled(!checking, upd_btn)
                         .on_hover_text("Check GitHub Releases for BoughByte updates");
                     if has_update {
-                        let dot_pos = Pos2::new(upd_resp.rect.right() - 4.0, upd_resp.rect.top() + 4.0);
+                        let dot_pos =
+                            Pos2::new(upd_resp.rect.right() - 4.5, upd_resp.rect.top() + 4.5);
                         ui.painter().circle_filled(dot_pos, 3.0, palette.accent);
                     }
                     if upd_resp.clicked() {
                         action = ToolbarAction::CheckUpdates;
                     }
 
-                    // Run as Admin button (subtle shield, only when not elevated)
-                    if !is_elevated {
+                    // Run as Admin button OR subtle Admin pill when elevated
+                    if !state.is_elevated {
                         let (a_rect, a_resp) =
-                            ui.allocate_exact_size(Vec2::new(104.0, 26.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(108.0, 26.0), Sense::click());
                         let bg = if a_resp.hovered() {
                             palette.bg_row_hover
                         } else {
                             palette.bg_elevated
                         };
-                        ui.painter().rect_filled(a_rect, CornerRadius::same(5), bg);
+                        ui.painter().rect_filled(a_rect, CornerRadius::same(6), bg);
                         ui.painter().rect_stroke(
                             a_rect,
-                            CornerRadius::same(5),
+                            CornerRadius::same(6),
                             Stroke::new(
                                 1.0_f32,
                                 if a_resp.hovered() {
@@ -292,144 +306,104 @@ pub fn show_toolbar(
                         );
                         draw_shield_icon(
                             ui.painter(),
-                            Pos2::new(a_rect.left() + 13.0, a_rect.center().y),
+                            Pos2::new(a_rect.left() + 14.0, a_rect.center().y),
                             palette.warning,
                         );
                         ui.painter().text(
-                            Pos2::new(a_rect.left() + 24.0, a_rect.center().y),
+                            Pos2::new(a_rect.left() + 26.0, a_rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             "Run as Admin",
-                            egui::FontId::proportional(11.5),
+                            egui::FontId::proportional(11.8),
                             palette.text_secondary,
                         );
                         if a_resp
                             .on_hover_text(
-                                "Restart elevated to unlock direct NTFS MFT scanning & read protected system folders",
+                                "Restart elevated to unlock direct NTFS MFT scanning & read protected folders",
                             )
                             .clicked()
                         {
                             action = ToolbarAction::RunAsAdmin;
                         }
                     } else {
-                        // Compact subtle Admin badge when elevated
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(66.0, 24.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(68.0, 26.0), Sense::hover());
                         ui.painter().rect_filled(
                             rect,
-                            CornerRadius::same(5),
+                            CornerRadius::same(6),
                             palette.success.gamma_multiply(0.14),
                         );
                         ui.painter().rect_stroke(
                             rect,
-                            CornerRadius::same(5),
-                            Stroke::new(1.0_f32, palette.success.gamma_multiply(0.45)),
+                            CornerRadius::same(6),
+                            Stroke::new(1.0_f32, palette.success.gamma_multiply(0.42)),
                             StrokeKind::Inside,
                         );
                         draw_shield_icon(
                             ui.painter(),
-                            Pos2::new(rect.left() + 12.0, rect.center().y),
+                            Pos2::new(rect.left() + 13.0, rect.center().y),
                             palette.success,
                         );
                         ui.painter().text(
-                            Pos2::new(rect.left() + 22.0, rect.center().y),
+                            Pos2::new(rect.left() + 24.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             "Admin",
-                            egui::FontId::proportional(11.5),
+                            egui::FontId::proportional(11.8),
                             palette.success,
                         );
                         resp.on_hover_text(
                             "Running with Administrator privileges (Direct NTFS MFT enabled)",
                         );
                     }
+
+                    // View Dropdown Menu (Panels, Columns, Display, Windows Integration)
+                    if let Some(view_act) = show_view_menu(ui, palette, state) {
+                        action = view_act;
+                    }
                 });
             });
         });
 
-    // 1px hairline between Row 1 and Row 2
     draw_hairline(ui, palette.border_subtle);
 
-    // Row 2: Display Mode, Units, Expand Levels, Grouping, Export, Filter
+    // Row 2: Compact Controls Strip (Quick Mode selector, Export, Search/Filter)
     Frame::NONE
         .fill(palette.bg_subbar)
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(12, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Mode segmented buttons
-                ui.label(RichText::new("View:").size(11.5).color(palette.text_muted));
-                for mode in DisplayMode::ALL {
-                    let active = mode == display_mode;
-                    if segmented_btn(ui, mode.label(), active, palette) {
-                        action = ToolbarAction::SetDisplayMode(mode);
-                    }
-                }
-
-                toolbar_divider(ui, palette, 18.0);
-
-                // Units selector
-                ui.label(RichText::new("Units:").size(11.5).color(palette.text_muted));
-                egui::ComboBox::from_id_salt("size_unit_combo")
-                    .width(56.0)
-                    .selected_text(RichText::new(size_unit.label()).size(12.0))
-                    .show_ui(ui, |ui| {
-                        for u in SizeUnit::ALL {
-                            if ui.selectable_label(u == size_unit, u.label()).clicked() {
-                                action = ToolbarAction::SetSizeUnit(u);
+                // Quick Mode segmented pill bar
+                Frame::NONE
+                    .fill(palette.bg_canvas)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for mode in DisplayMode::ALL {
+                                let active = mode == state.display_mode;
+                                if mode_pill_btn(ui, mode.label(), active, palette) {
+                                    action = ToolbarAction::SetDisplayMode(mode);
+                                }
                             }
-                        }
+                        });
                     });
 
                 toolbar_divider(ui, palette, 18.0);
 
-                // Expand Level controls
-                ui.label(
-                    RichText::new("Expand:")
-                        .size(11.5)
-                        .color(palette.text_muted),
-                );
-                for (lbl, lvl) in [("1", 1usize), ("2", 2), ("3", 3), ("All", usize::MAX)] {
-                    let btn = egui::Button::new(RichText::new(lbl).size(11.5).color(if has_tree {
-                        palette.text_secondary
-                    } else {
-                        palette.text_muted
-                    }))
-                    .fill(palette.bg_elevated)
-                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(24.0, 21.0));
-                    if ui
-                        .add_enabled(has_tree, btn)
-                        .on_hover_text(if lvl == usize::MAX {
-                            "Expand all directories".to_string()
-                        } else {
-                            format!("Expand tree to depth {lvl}")
-                        })
-                        .clicked()
-                    {
-                        action = ToolbarAction::ExpandToLevel(lvl);
-                    }
-                }
-
-                toolbar_divider(ui, palette, 18.0);
-
-                // Group [N Files] toggle
-                if segmented_btn(ui, "[Files]", group_files, palette) {
-                    action = ToolbarAction::ToggleGroupFiles;
-                }
-
-                toolbar_divider(ui, palette, 18.0);
-
                 // Export menu
-                ui.add_enabled_ui(has_tree, |ui| {
+                ui.add_enabled_ui(state.has_tree, |ui| {
                     ui.menu_button(
-                        RichText::new("Export").size(12.0).color(if has_tree {
+                        RichText::new("Export").size(12.0).color(if state.has_tree {
                             palette.text_secondary
                         } else {
                             palette.text_muted
                         }),
                         |ui| {
+                            ui.set_min_width(160.0);
                             if ui.button("Export as CSV...").clicked() {
                                 action = ToolbarAction::ExportCsv;
                                 ui.close_menu();
@@ -442,43 +416,107 @@ pub fn show_toolbar(
                     );
                 });
 
-                // Right-aligned Search/Filter box
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let has_filter = !filter_text.is_empty();
-                    if has_filter
-                        && ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("x").size(12.0).color(palette.text_secondary),
-                                )
-                                .frame(false)
-                                .min_size(Vec2::new(18.0, 20.0)),
-                            )
-                            .on_hover_text("Clear filter (Esc)")
-                            .clicked()
-                    {
-                        action = ToolbarAction::ClearFilter;
-                    }
-
-                    let filter_id = Id::new("toolbar_filter_input");
-                    let edit = egui::TextEdit::singleline(filter_text)
-                        .id(filter_id)
-                        .hint_text(
-                            RichText::new("Filter files & folders... (Ctrl+F)")
+                // Subtle current path indicator in remaining middle space (when scanning or loaded)
+                let target_display: Option<String> = if state.is_all_disks {
+                    Some(format!("This PC ({} Drives)", state.drives.len()))
+                } else {
+                    state
+                        .current_target
+                        .map(|t| t.to_string_lossy().to_string())
+                };
+                if let Some(target_str) = target_display {
+                    let avail = ui.available_width();
+                    if avail > 320.0 {
+                        toolbar_divider(ui, palette, 18.0);
+                        let max_chars = ((avail - 280.0) / 6.5).clamp(16.0, 68.0) as usize;
+                        ui.label(
+                            RichText::new(truncate_middle(&target_str, max_chars))
+                                .size(11.5)
                                 .color(palette.text_muted),
                         )
-                        .desired_width(210.0)
-                        .margin(Margin::symmetric(8, 3));
-                    let resp = ui.add(edit);
-                    if focus_filter {
-                        resp.request_focus();
+                        .on_hover_text(&target_str);
                     }
-                    if resp.has_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
-                        && has_filter
-                    {
-                        action = ToolbarAction::ClearFilter;
-                    }
+                }
+
+                // Right-aligned Search / Filter box
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let has_filter = !filter_text.is_empty();
+
+                    Frame::NONE
+                        .fill(palette.bg_input)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if has_filter {
+                                palette.accent.gamma_multiply(0.75)
+                            } else {
+                                palette.border_subtle
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (icon_r, _) =
+                                    ui.allocate_exact_size(Vec2::new(13.0, 18.0), Sense::hover());
+                                draw_search_icon(
+                                    ui.painter(),
+                                    icon_r.center(),
+                                    if has_filter {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                );
+
+                                let filter_id = Id::new("toolbar_filter_input");
+                                let edit = egui::TextEdit::singleline(filter_text)
+                                    .id(filter_id)
+                                    .frame(false)
+                                    .hint_text(
+                                        RichText::new("Search / Filter... (Ctrl+F)")
+                                            .size(12.0)
+                                            .color(palette.text_muted),
+                                    )
+                                    .desired_width(190.0);
+                                let resp = ui.add(edit);
+                                if state.focus_filter {
+                                    resp.request_focus();
+                                }
+                                if resp.has_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                    && has_filter
+                                {
+                                    action = ToolbarAction::ClearFilter;
+                                }
+
+                                if has_filter {
+                                    let (clr_r, clr_resp) = ui
+                                        .allocate_exact_size(Vec2::new(16.0, 16.0), Sense::click());
+                                    if clr_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            clr_r,
+                                            CornerRadius::same(4),
+                                            palette.bg_row_hover,
+                                        );
+                                    }
+                                    draw_close_icon(
+                                        ui.painter(),
+                                        clr_r.center(),
+                                        3.2,
+                                        if clr_resp.hovered() {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_muted
+                                        },
+                                    );
+                                    if clr_resp.on_hover_text("Clear filter (Esc)").clicked() {
+                                        action = ToolbarAction::ClearFilter;
+                                    }
+                                }
+                            });
+                        });
                 });
             });
         });
@@ -487,41 +525,201 @@ pub fn show_toolbar(
     action
 }
 
-fn draw_brand_mark(ui: &mut Ui, palette: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(92.0, 24.0), Sense::hover());
+fn show_view_menu(
+    ui: &mut Ui,
+    palette: &Palette,
+    state: &ToolbarState<'_>,
+) -> Option<ToolbarAction> {
+    let mut action: Option<ToolbarAction> = None;
+
+    ui.menu_button(
+        RichText::new("View").size(12.2).color(palette.text_primary),
+        |ui| {
+            ui.set_min_width(255.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            // ── Panels ──
+            menu_section_header(ui, "Panels", palette);
+            let mut show_panel = state.show_right_panel;
+            if ui
+                .checkbox(&mut show_panel, "Show Analysis Panel (Treemap & Charts)")
+                .changed()
+            {
+                action = Some(ToolbarAction::SetShowRightPanel(show_panel));
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for tab in RightTab::ALL {
+                    let active = state.show_right_panel && state.right_tab == tab;
+                    let short = match tab {
+                        RightTab::Treemap => "Treemap",
+                        RightTab::Extensions => "Extensions",
+                        RightTab::TopFiles => "Top 100",
+                        RightTab::FileAges => "Ages",
+                    };
+                    if mode_pill_btn(ui, short, active, palette) {
+                        action = Some(ToolbarAction::SelectRightTab(tab));
+                        ui.close_menu();
+                    }
+                }
+            });
+
+            ui.add_space(2.0);
+            ui.separator();
+
+            // ── Columns ──
+            menu_section_header(ui, "Columns", palette);
+            let mut cols = state.visible_columns;
+            let mut cols_changed = false;
+            ui.columns(2, |columns| {
+                cols_changed |= columns[0].checkbox(&mut cols.size, "Size").changed();
+                cols_changed |= columns[0]
+                    .checkbox(&mut cols.allocated, "Allocated")
+                    .changed();
+                cols_changed |= columns[0].checkbox(&mut cols.percent, "% Parent").changed();
+
+                cols_changed |= columns[1].checkbox(&mut cols.files, "Files").changed();
+                cols_changed |= columns[1].checkbox(&mut cols.folders, "Folders").changed();
+                cols_changed |= columns[1]
+                    .checkbox(&mut cols.modified, "Last Modified")
+                    .changed();
+            });
+            if cols_changed {
+                action = Some(ToolbarAction::SetVisibleColumns(cols));
+            }
+
+            ui.add_space(2.0);
+            ui.separator();
+
+            // ── Display ──
+            menu_section_header(ui, "Display", palette);
+
+            ui.menu_button(format!("Units: {}", state.size_unit.label()), |ui| {
+                ui.set_min_width(110.0);
+                for u in SizeUnit::ALL {
+                    if ui
+                        .selectable_label(u == state.size_unit, u.label())
+                        .clicked()
+                    {
+                        action = Some(ToolbarAction::SetSizeUnit(u));
+                        ui.close_menu();
+                    }
+                }
+            });
+
+            ui.add_enabled_ui(state.has_tree, |ui| {
+                ui.menu_button("Expand Level", |ui| {
+                    ui.set_min_width(135.0);
+                    for (lbl, lvl) in [
+                        ("Level 1", 1usize),
+                        ("Level 2", 2),
+                        ("Level 3", 3),
+                        ("Expand All", usize::MAX),
+                        ("Collapse All", 0),
+                    ] {
+                        if ui.button(lbl).clicked() {
+                            action = Some(ToolbarAction::ExpandToLevel(lvl));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+
+            let mut group = state.group_files;
+            if ui
+                .checkbox(&mut group, "Group Files in [N Files]")
+                .changed()
+            {
+                action = Some(ToolbarAction::ToggleGroupFiles);
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Theme:")
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                );
+                ui.add_space(4.0);
+                if mode_pill_btn(ui, "Dark", state.theme_mode == ThemeMode::Dark, palette) {
+                    action = Some(ToolbarAction::SetTheme(ThemeMode::Dark));
+                }
+                if mode_pill_btn(ui, "Light", state.theme_mode == ThemeMode::Light, palette) {
+                    action = Some(ToolbarAction::SetTheme(ThemeMode::Light));
+                }
+            });
+
+            ui.add_space(2.0);
+            ui.separator();
+
+            // ── Windows Integration & Privileges ──
+            menu_section_header(ui, "Windows Integration & Privileges", palette);
+
+            let mut ctx_menu = state.explorer_context_menu;
+            if ui
+                .checkbox(
+                    &mut ctx_menu,
+                    "Explorer Context Menu (\"Scan with BoughByte\")",
+                )
+                .on_hover_text("Add \"Scan with BoughByte\" to Windows Explorer right-click menu")
+                .changed()
+            {
+                action = Some(ToolbarAction::SetExplorerContextMenu(ctx_menu));
+            }
+
+            let mut always_admin = state.always_run_as_admin;
+            if ui
+                .checkbox(&mut always_admin, "Always Run as Administrator")
+                .on_hover_text(
+                    "Automatically request UAC elevation on startup for direct NTFS MFT speed",
+                )
+                .changed()
+            {
+                action = Some(ToolbarAction::SetAlwaysRunAsAdmin(always_admin));
+            }
+        },
+    );
+
+    action
+}
+
+fn menu_section_header(ui: &mut Ui, title: &str, palette: &Palette) {
+    ui.label(
+        RichText::new(title)
+            .strong()
+            .size(11.0)
+            .color(palette.text_muted),
+    );
+}
+
+fn draw_brand_mark(ui: &mut Ui, logo_tex: Option<&egui::TextureHandle>, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(102.0, 26.0), Sense::hover());
     let icon_rect = Rect::from_min_size(
-        Pos2::new(rect.left(), rect.center().y - 8.0),
-        Vec2::new(16.0, 16.0),
+        Pos2::new(rect.left(), rect.center().y - 11.0),
+        Vec2::new(22.0, 22.0),
     );
-    ui.painter()
-        .rect_filled(icon_rect, CornerRadius::same(4), palette.accent);
-    // Minimal geometric tree/branch emblem inside mark
-    let dark = palette.accent_text;
-    let cx = icon_rect.center().x;
-    let cy = icon_rect.center().y;
-    ui.painter().line_segment(
-        [Pos2::new(cx, cy - 4.5), Pos2::new(cx, cy + 4.5)],
-        Stroke::new(1.8_f32, dark),
-    );
-    ui.painter().line_segment(
-        [Pos2::new(cx, cy + 0.5), Pos2::new(cx - 4.0, cy - 3.0)],
-        Stroke::new(1.6_f32, dark),
-    );
-    ui.painter().line_segment(
-        [Pos2::new(cx, cy - 1.0), Pos2::new(cx + 4.0, cy - 4.0)],
-        Stroke::new(1.6_f32, dark),
-    );
+    if let Some(tex) = logo_tex {
+        ui.painter().image(
+            tex.id(),
+            icon_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter()
+            .rect_filled(icon_rect, CornerRadius::same(5), palette.accent);
+    }
     ui.painter().text(
-        Pos2::new(icon_rect.right() + 6.0, rect.center().y),
+        Pos2::new(icon_rect.right() + 7.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         "BoughByte",
-        egui::FontId::proportional(13.5),
+        egui::FontId::proportional(14.0),
         palette.text_primary,
     );
 }
 
-fn drive_chip_button(ui: &mut Ui, drive: &DriveInfo, active: bool, palette: &Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(58.0, 26.0), Sense::click());
+fn all_disks_chip_button(ui: &mut Ui, active: bool, drive_count: usize, palette: &Palette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(72.0, 26.0), Sense::click());
     let bg = if active {
         palette.accent_soft
     } else if resp.hovered() {
@@ -537,15 +735,71 @@ fn drive_chip_button(ui: &mut Ui, drive: &DriveInfo, active: bool, palette: &Pal
         palette.border_subtle
     };
 
-    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(5),
+        CornerRadius::same(6),
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
 
-    // Drive letter label (e.g. "C:\")
+    // Crisp multi-bar mini icon + "All Disks" label
+    let dot_col = if active {
+        palette.accent
+    } else {
+        palette.text_secondary
+    };
+    let lx = rect.left() + 8.0;
+    let cy = rect.center().y;
+    for dy in [-3.5_f32, 0.0, 3.5] {
+        let bar = Rect::from_min_size(Pos2::new(lx, cy + dy - 1.0), Vec2::new(7.0, 2.0));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), dot_col);
+    }
+
+    ui.painter().text(
+        Pos2::new(lx + 11.0, cy),
+        egui::Align2::LEFT_CENTER,
+        "All Disks",
+        egui::FontId::proportional(11.6),
+        if active {
+            palette.accent
+        } else {
+            palette.text_primary
+        },
+    );
+
+    let tip = format!(
+        "Scan all {drive_count} local drives simultaneously (This PC)\nShows unified directory tree, treemap, and analytics across all disks"
+    );
+    resp.on_hover_text(tip).clicked()
+}
+
+fn drive_chip_button(ui: &mut Ui, drive: &DriveInfo, active: bool, palette: &Palette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(62.0, 26.0), Sense::click());
+    let bg = if active {
+        palette.accent_soft
+    } else if resp.hovered() {
+        palette.bg_row_hover
+    } else {
+        palette.bg_elevated
+    };
+    let border = if active {
+        palette.accent
+    } else if resp.hovered() {
+        palette.border_strong
+    } else {
+        palette.border_subtle
+    };
+
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+
     let label = format!("{}:\\", drive.letter);
     ui.painter().text(
         Pos2::new(rect.left() + 8.0, rect.top() + 8.5),
@@ -559,17 +813,15 @@ fn drive_chip_button(ui: &mut Ui, drive: &DriveInfo, active: bool, palette: &Pal
         },
     );
 
-    // Used percentage text on right
     let frac = drive.used_fraction();
     ui.painter().text(
-        Pos2::new(rect.right() - 6.0, rect.top() + 8.5),
+        Pos2::new(rect.right() - 7.0, rect.top() + 8.5),
         egui::Align2::RIGHT_CENTER,
         format!("{:.0}%", frac * 100.0),
         egui::FontId::proportional(10.0),
         palette.text_muted,
     );
 
-    // Compact bottom usage bar
     let bar_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 6.0, rect.bottom() - 6.0),
         Pos2::new(rect.right() - 6.0, rect.bottom() - 3.0),
@@ -616,8 +868,8 @@ fn drive_chip_button(ui: &mut Ui, drive: &DriveInfo, active: bool, palette: &Pal
     resp.on_hover_text(tip).clicked()
 }
 
-fn segmented_btn(ui: &mut Ui, label: &str, active: bool, palette: &Palette) -> bool {
-    let btn = egui::Button::new(RichText::new(label).size(11.5).color(if active {
+fn mode_pill_btn(ui: &mut Ui, label: &str, active: bool, palette: &Palette) -> bool {
+    let btn = egui::Button::new(RichText::new(label).size(11.8).color(if active {
         palette.accent
     } else {
         palette.text_secondary
@@ -625,17 +877,14 @@ fn segmented_btn(ui: &mut Ui, label: &str, active: bool, palette: &Palette) -> b
     .fill(if active {
         palette.accent_soft
     } else {
-        palette.bg_elevated
+        Color32::TRANSPARENT
     })
-    .stroke(Stroke::new(
-        1.0_f32,
-        if active {
-            palette.accent.gamma_multiply(0.8)
-        } else {
-            palette.border_subtle
-        },
-    ))
-    .corner_radius(CornerRadius::same(4))
+    .stroke(if active {
+        Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.65))
+    } else {
+        Stroke::NONE
+    })
+    .corner_radius(CornerRadius::same(5))
     .min_size(Vec2::new(0.0, 21.0));
     ui.add(btn).clicked()
 }

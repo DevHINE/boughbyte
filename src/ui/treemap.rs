@@ -20,9 +20,7 @@ pub enum TreemapAction {
     Select(NodeId),
     DrillDown(NodeId),
     OpenInExplorer(NodeId),
-    CopyFullPath(NodeId),
-    ShowProperties(NodeId),
-    RequestRecycleBin(NodeId),
+    ShowNativeContextMenu(NodeId),
 }
 
 #[derive(Debug, Clone)]
@@ -304,7 +302,6 @@ impl TreemapView {
                         item,
                         self.cached_total_weight,
                         size_unit,
-                        palette,
                         &mut next_root,
                         &mut action,
                     );
@@ -393,7 +390,6 @@ impl TreemapView {
                         item,
                         self.cached_total_weight,
                         size_unit,
-                        palette,
                         &mut next_root,
                         &mut action,
                     );
@@ -552,7 +548,6 @@ fn handle_tile_interaction(
     item: &TreemapItem,
     total_weight: u64,
     size_unit: SizeUnit,
-    palette: &Palette,
     next_root: &mut Option<NodeId>,
     action: &mut TreemapAction,
 ) {
@@ -566,36 +561,9 @@ fn handle_tile_interaction(
             }
         } else if resp.clicked() {
             *action = TreemapAction::Select(nid);
+        } else if resp.secondary_clicked() {
+            *action = TreemapAction::ShowNativeContextMenu(nid);
         }
-
-        resp.context_menu(|ui| {
-            ui.set_min_width(170.0);
-            if item.is_dir && ui.button("Drill Down").clicked() {
-                *next_root = Some(nid);
-                *action = TreemapAction::DrillDown(nid);
-                ui.close_menu();
-            }
-            if ui.button("Open in Explorer").clicked() {
-                *action = TreemapAction::OpenInExplorer(nid);
-                ui.close_menu();
-            }
-            if ui.button("Copy Full Path").clicked() {
-                *action = TreemapAction::CopyFullPath(nid);
-                ui.close_menu();
-            }
-            if ui.button("Properties").clicked() {
-                *action = TreemapAction::ShowProperties(nid);
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui
-                .button(RichText::new("Move to Recycle Bin...").color(palette.danger))
-                .clicked()
-            {
-                *action = TreemapAction::RequestRecycleBin(nid);
-                ui.close_menu();
-            }
-        });
     }
 
     if resp.hovered() {
@@ -612,7 +580,9 @@ fn handle_tile_interaction(
             item.category.label()
         };
         let hint = if item.is_dir && item.node_id.is_some() {
-            "\nClick to select  •  Double-click to drill down"
+            "\nClick to select  •  Double-click to drill down  •  Right-click for Windows menu"
+        } else if item.node_id.is_some() {
+            "\nClick to select  •  Right-click for Windows menu"
         } else {
             ""
         };

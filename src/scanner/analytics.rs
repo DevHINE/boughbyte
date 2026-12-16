@@ -6,10 +6,23 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 const TOP_FILES_LIMIT: usize = 100;
+const NO_EXT_KEY: &str = "(no ext)";
 
 /// Computes Extensions breakdown, Top 100 Largest Files, and 7-bucket File Ages in a single O(N) pass.
+/// Uses zero-allocation stack-buffered extension normalization for high throughput during live streaming.
 pub fn compute_analytics(tree: &ScanTree) -> ScanAnalytics {
     compute_analytics_at(tree, Utc::now().timestamp())
+}
+
+/// Extracts the raw extension slice after the last `.` in a filename (matching `Path::extension`
+/// semantics: dotfiles like `.gitignore` or trailing dots like `foo.` have no extension).
+#[inline]
+fn raw_extension_slice(name: &str) -> Option<&str> {
+    let dot = name.rfind('.')?;
+    if dot == 0 || dot + 1 >= name.len() {
+        return None;
+    }
+    Some(&name[dot + 1..])
 }
 
 pub(crate) fn compute_analytics_at(tree: &ScanTree, now_secs: i64) -> ScanAnalytics {
@@ -24,6 +37,10 @@ pub(crate) fn compute_analytics_at(tree: &ScanTree, now_secs: i64) -> ScanAnalyt
     let mut total_file_alloc = 0u64;
     let mut total_file_size = 0u64;
 
+    // Reusable stack buffer for `.<lowercase_ext>` to avoid heap allocation per file.
+    let mut ext_buf = [0u8; 64];
+    ext_buf[0] = b'.';
+
     for node in &tree.nodes {
         if node.is_dir {
             continue;
@@ -36,17 +53,42 @@ pub(crate) fn compute_analytics_at(tree: &ScanTree, now_secs: i64) -> ScanAnalyt
         total_file_alloc = total_file_alloc.saturating_add(node.allocated);
         total_file_size = total_file_size.saturating_add(node.size);
 
-        // 1. Extension aggregation
-        let ext_raw = node.extension();
-        let ext_key = if ext_raw.is_empty() {
-            "(no ext)".to_string()
-        } else {
-            format!(".{ext_raw}")
-        };
-        let entry = ext_map.entry(ext_key).or_insert((0, 0, 0));
-        entry.0 = entry.0.saturating_add(node.size);
-        entry.1 = entry.1.saturating_add(node.allocated);
-        entry.2 = entry.2.saturating_add(1);
+        // 1. Extension aggregation (zero heap alloc on cache hit!)
+        match raw_extension_slice(&node.name) {
+            None => {
+                if let Some(entry) = ext_map.get_mut(NO_EXT_KEY) {
+                    entry.0 = entry.0.saturating_add(node.size);
+                    entry.1 = entry.1.saturating_add(node.allocated);
+                    entry.2 = entry.2.saturating_add(1);
+                } else {
+                    ext_map.insert(NO_EXT_KEY.to_string(), (node.size, node.allocated, 1));
+                }
+            }
+            Some(raw_ext) => {
+                let bytes = raw_ext.as_bytes();
+                if bytes.len() < ext_buf.len() && bytes.is_ascii() {
+                    for (dst, &src) in ext_buf[1..1 + bytes.len()].iter_mut().zip(bytes) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    // SAFETY: `bytes.is_ascii()` guarantees all bytes in `ext_buf[..1 + bytes.len()]` are valid ASCII UTF-8.
+                    let key_str =
+                        unsafe { std::str::from_utf8_unchecked(&ext_buf[..1 + bytes.len()]) };
+                    if let Some(entry) = ext_map.get_mut(key_str) {
+                        entry.0 = entry.0.saturating_add(node.size);
+                        entry.1 = entry.1.saturating_add(node.allocated);
+                        entry.2 = entry.2.saturating_add(1);
+                    } else {
+                        ext_map.insert(key_str.to_string(), (node.size, node.allocated, 1));
+                    }
+                } else {
+                    let ext_key = format!(".{}", raw_ext.to_ascii_lowercase());
+                    let entry = ext_map.entry(ext_key).or_insert((0, 0, 0));
+                    entry.0 = entry.0.saturating_add(node.size);
+                    entry.1 = entry.1.saturating_add(node.allocated);
+                    entry.2 = entry.2.saturating_add(1);
+                }
+            }
+        }
 
         // 2. Top 100 files (rank primarily by allocated, tie-break by logical size)
         let key = (node.allocated, node.size, node.id);

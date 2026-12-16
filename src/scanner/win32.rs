@@ -1,33 +1,200 @@
 use crate::model::{
     FILE_ATTR_COMPRESSED, FILE_ATTR_DIRECTORY, FILE_ATTR_OFFLINE, FILE_ATTR_RECALL_ON_DATA_ACCESS,
     FILE_ATTR_RECALL_ON_OPEN, FILE_ATTR_REPARSE_POINT, FILE_ATTR_SPARSE, FsNode, NodeId,
-    ScanEngineKind, ScanProgress, ScanStats, ScanTree, filetime_to_unix_secs, round_up_to_cluster,
+    ScanEngineKind, ScanProgress, ScanStats, ScanTree, SortColumn, SortDir, filetime_to_unix_secs,
+    round_up_to_cluster,
 };
+use crate::scanner::analytics::compute_analytics;
 use crate::scanner::shell::query_volume_info;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-struct DirTreeNode {
-    name: String,
-    is_dir: bool,
-    size: u64,
-    allocated: u64,
-    modified: i64,
-    attributes: u32,
-    is_reparse: bool,
-    is_cloud_offline: bool,
-    is_compressed: bool,
-    children: Vec<DirTreeNode>,
+const DEFAULT_FIRST_SNAPSHOT_MS: u64 = 50;
+const DEFAULT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 120;
+const MAX_SNAPSHOT_INTERVAL_MS: u64 = 600;
+const PATH_UPDATE_INTERVAL_MS: u64 = 60;
+
+/// Scans `root` using parallel multi-threaded directory enumeration without intermediate snapshots.
+pub fn scan_parallel_win32(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
+    scan_parallel_win32_impl(
+        root,
+        progress,
+        false,
+        DEFAULT_FIRST_SNAPSHOT_MS,
+        DEFAULT_MIN_SNAPSHOT_INTERVAL_MS,
+        &|_| {},
+    )
 }
 
-/// Scans `root` using parallel multi-threaded directory enumeration.
-/// On Windows, uses `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`),
-/// `\\?\` long path prefix, cluster rounding, `GetCompressedFileSizeW`, zero-hydration cloud
-/// placeholder handling, and reparse-point cycle protection.
-pub fn scan_parallel_win32(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
+/// Scans `root` using parallel multi-threaded Win32 enumeration (`FindFirstFileExW` with
+/// `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`, direct `\\?\` UTF-16 wide paths,
+/// per-directory batched arena insertion, and throttled live `ScanTree` snapshots).
+///
+/// Intermediate snapshots passed to `on_snapshot` have `stats.is_partial == true`, stable `NodeId`s,
+/// computed aggregates, sorted children, and live analytics.
+pub fn scan_parallel_win32_streaming<F>(
+    root: &Path,
+    progress: Arc<ScanProgress>,
+    on_snapshot: F,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
+    scan_parallel_win32_impl(
+        root,
+        progress,
+        true,
+        DEFAULT_FIRST_SNAPSHOT_MS,
+        DEFAULT_MIN_SNAPSHOT_INTERVAL_MS,
+        &on_snapshot,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn scan_parallel_win32_streaming_with_intervals<F>(
+    root: &Path,
+    progress: Arc<ScanProgress>,
+    first_snapshot_ms: u64,
+    min_interval_ms: u64,
+    on_snapshot: F,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
+    scan_parallel_win32_impl(
+        root,
+        progress,
+        true,
+        first_snapshot_ms,
+        min_interval_ms,
+        &on_snapshot,
+    )
+}
+
+struct StreamContext<'a> {
+    arena: Mutex<Vec<FsNode>>,
+    root_path: PathBuf,
+    fs_name: String,
+    cluster_size: u64,
+    drive_total_bytes: u64,
+    drive_free_bytes: u64,
+    started: Instant,
+    progress: Arc<ScanProgress>,
+    emit_snapshots: bool,
+    min_interval_ms: u64,
+    next_snapshot_ms: AtomicU64,
+    next_path_update_ms: AtomicU64,
+    snapshot_in_progress: AtomicBool,
+    on_snapshot: &'a (dyn Fn(ScanTree) + Send + Sync),
+}
+
+impl<'a> StreamContext<'a> {
+    fn maybe_update_current_path(&self, wide_or_str: impl FnOnce() -> String) {
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        let due = self.next_path_update_ms.load(Ordering::Relaxed);
+        if elapsed >= due
+            && self
+                .next_path_update_ms
+                .compare_exchange(
+                    due,
+                    elapsed.saturating_add(PATH_UPDATE_INTERVAL_MS),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.progress.set_current_path(wide_or_str());
+        }
+    }
+
+    fn maybe_emit_snapshot(&self, force_initial: bool) {
+        if !self.emit_snapshots || self.progress.is_cancelled() {
+            return;
+        }
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        if !force_initial && elapsed < self.next_snapshot_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        if self
+            .snapshot_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+
+        struct ResetFlag<'b>(&'b AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetFlag(&self.snapshot_in_progress);
+
+        let snap_started = Instant::now();
+        let nodes_clone = {
+            let Ok(guard) = self.arena.lock() else {
+                return;
+            };
+            guard.clone()
+        };
+
+        let stats = ScanStats {
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            engine: ScanEngineKind::ParallelWin32,
+            cluster_size: self.cluster_size,
+            fs_name: self.fs_name.clone(),
+            drive_total_bytes: self.drive_total_bytes,
+            drive_free_bytes: self.drive_free_bytes,
+            error_count: self.progress.errors_count.load(Ordering::Relaxed),
+            root_path: self.root_path.clone(),
+            is_partial: true,
+        };
+
+        let mut tree = ScanTree {
+            nodes: nodes_clone,
+            root: 0,
+            root_path: self.root_path.clone(),
+            stats,
+            analytics: Default::default(),
+            is_virtual_root: false,
+            virtual_mount_paths: Vec::new(),
+        };
+        tree.recompute_aggregates();
+        tree.sort_children(SortColumn::Allocated, SortDir::Desc);
+        tree.analytics = compute_analytics(&tree);
+
+        (self.on_snapshot)(tree);
+
+        let build_ms = snap_started.elapsed().as_millis() as u64;
+        let next_delay = if self.min_interval_ms == 0 {
+            0
+        } else {
+            build_ms
+                .saturating_mul(4)
+                .clamp(self.min_interval_ms, MAX_SNAPSHOT_INTERVAL_MS)
+        };
+        self.next_snapshot_ms.store(
+            self.started
+                .elapsed()
+                .as_millis()
+                .saturating_add(next_delay as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+fn scan_parallel_win32_impl(
+    root: &Path,
+    progress: Arc<ScanProgress>,
+    emit_snapshots: bool,
+    first_snapshot_ms: u64,
+    min_interval_ms: u64,
+    on_snapshot: &(dyn Fn(ScanTree) + Send + Sync),
+) -> Result<ScanTree, String> {
     let started = Instant::now();
 
     if !root.exists() {
@@ -39,70 +206,86 @@ pub fn scan_parallel_win32(root: &Path, progress: Arc<ScanProgress>) -> Result<S
 
     let (fs_name, cluster_size, drive_total_bytes, drive_free_bytes) = query_volume_info(root);
 
-    let root_children = scan_dir_entries(root, cluster_size, &progress, true)?;
+    let init_stats = ScanStats {
+        elapsed_ms: 0,
+        engine: ScanEngineKind::ParallelWin32,
+        cluster_size,
+        fs_name: fs_name.clone(),
+        drive_total_bytes,
+        drive_free_bytes,
+        error_count: 0,
+        root_path: root.to_path_buf(),
+        is_partial: false,
+    };
+    let initial_tree = ScanTree::new(root.to_path_buf(), init_stats);
+    let mut initial_nodes = initial_tree.nodes;
+    initial_nodes.reserve(4096);
+
+    let ctx = StreamContext {
+        arena: Mutex::new(initial_nodes),
+        root_path: root.to_path_buf(),
+        fs_name,
+        cluster_size,
+        drive_total_bytes,
+        drive_free_bytes,
+        started,
+        progress: Arc::clone(&progress),
+        emit_snapshots,
+        min_interval_ms,
+        next_snapshot_ms: AtomicU64::new(first_snapshot_ms),
+        next_path_update_ms: AtomicU64::new(0),
+        snapshot_in_progress: AtomicBool::new(false),
+        on_snapshot,
+    };
+
+    #[cfg(windows)]
+    {
+        let root_wide = to_long_wide_base(root);
+        scan_dir_live_win32(0, &root_wide, &ctx, true)?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        scan_dir_live_portable(0, root, &ctx, true)?;
+    }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let error_count = progress.errors_count.load(Ordering::Relaxed);
+    let nodes = ctx
+        .arena
+        .into_inner()
+        .map_err(|_| "Scanner arena mutex poisoned".to_string())?;
 
     let stats = ScanStats {
         elapsed_ms,
         engine: ScanEngineKind::ParallelWin32,
-        cluster_size,
-        fs_name,
-        drive_total_bytes,
-        drive_free_bytes,
+        cluster_size: ctx.cluster_size,
+        fs_name: ctx.fs_name,
+        drive_total_bytes: ctx.drive_total_bytes,
+        drive_free_bytes: ctx.drive_free_bytes,
         error_count,
-        root_path: root.to_path_buf(),
+        root_path: ctx.root_path.clone(),
+        is_partial: false,
     };
 
-    let mut tree = ScanTree::new(root.to_path_buf(), stats);
-    let estimated = (progress.files_scanned.load(Ordering::Relaxed)
-        + progress.dirs_scanned.load(Ordering::Relaxed)) as usize;
-    if estimated > 16 {
-        tree.nodes.reserve(estimated);
-    }
-
-    // Flatten lock-free recursive tree into arena iteratively.
-    let mut stack: Vec<(NodeId, Vec<DirTreeNode>)> = vec![(tree.root, root_children)];
-    while let Some((parent_id, children)) = stack.pop() {
-        for child in children {
-            let is_dir = child.is_dir;
-            let file_count = if is_dir { 0 } else { 1 };
-            let node = FsNode {
-                id: 0,
-                parent: Some(parent_id),
-                name: child.name,
-                is_dir,
-                size: child.size,
-                allocated: child.allocated,
-                file_count,
-                folder_count: 0,
-                modified: child.modified,
-                attributes: child.attributes,
-                is_reparse: child.is_reparse,
-                is_cloud_offline: child.is_cloud_offline,
-                is_compressed: child.is_compressed,
-                children: Vec::new(),
-            };
-            let new_id = tree.add_node(parent_id, node);
-            if !child.children.is_empty() {
-                stack.push((new_id, child.children));
-            }
-        }
-    }
-
-    Ok(tree)
+    Ok(ScanTree {
+        nodes,
+        root: 0,
+        root_path: ctx.root_path,
+        stats,
+        analytics: Default::default(),
+        is_virtual_root: false,
+        virtual_mount_paths: Vec::new(),
+    })
 }
 
 #[cfg(windows)]
-fn scan_dir_entries(
-    dir_path: &Path,
-    cluster_size: u64,
-    progress: &Arc<ScanProgress>,
+fn scan_dir_live_win32(
+    parent_id: NodeId,
+    dir_wide: &[u16],
+    ctx: &StreamContext<'_>,
     is_root: bool,
-) -> Result<Vec<DirTreeNode>, String> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
+) -> Result<(), String> {
     use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{
         FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
@@ -111,18 +294,25 @@ fn scan_dir_entries(
     };
     use windows::core::PCWSTR;
 
-    if progress.is_cancelled() {
-        return Ok(Vec::new());
+    if ctx.progress.is_cancelled() {
+        return Ok(());
     }
 
-    progress.set_current_path(dir_path.to_string_lossy().into_owned());
+    ctx.maybe_update_current_path(|| display_wide_path(dir_wide));
 
-    let pattern_wide = make_long_search_pattern(dir_path);
+    // Reusable UTF-16 buffer for search pattern (`<dir_wide>\*\0`) and GetCompressedFileSizeW.
+    let base_slash_len = dir_wide.len() + 1;
+    let mut scratch: Vec<u16> = Vec::with_capacity(base_slash_len + 64);
+    scratch.extend_from_slice(dir_wide);
+    scratch.push(b'\\' as u16);
+    scratch.push(b'*' as u16);
+    scratch.push(0);
+
     let mut find_data = WIN32_FIND_DATAW::default();
 
     let handle = unsafe {
         FindFirstFileExW(
-            PCWSTR(pattern_wide.as_ptr()),
+            PCWSTR(scratch.as_ptr()),
             FindExInfoBasic,
             (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
             FindExSearchNameMatch,
@@ -134,22 +324,37 @@ fn scan_dir_entries(
     let handle = match handle {
         Ok(h) if h != INVALID_HANDLE_VALUE => h,
         Ok(_) | Err(_) => {
-            progress.errors_count.fetch_add(1, Ordering::Relaxed);
+            ctx.progress.errors_count.fetch_add(1, Ordering::Relaxed);
             if is_root {
-                return Err(format!("Cannot access directory: {}", dir_path.display()));
+                return Err(format!(
+                    "Cannot access directory: {}",
+                    display_wide_path(dir_wide)
+                ));
             }
-            return Ok(Vec::new());
+            return Ok(());
         }
     };
 
-    let mut files: Vec<DirTreeNode> = Vec::new();
-    let mut subdirs: Vec<(DirTreeNode, PathBuf)> = Vec::new();
+    struct FindHandleGuard(windows::Win32::Foundation::HANDLE);
+    impl Drop for FindHandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+    let _find_guard = FindHandleGuard(handle);
+
+    let mut batch_nodes: Vec<FsNode> = Vec::with_capacity(32);
+    // (index within `batch_nodes`, wide path to recurse into)
+    let mut subdir_paths: Vec<(usize, Vec<u16>)> = Vec::new();
     let mut local_files = 0u64;
     let mut local_dirs = 0u64;
     let mut local_bytes = 0u64;
+    let cluster_size = ctx.cluster_size;
 
     loop {
-        if progress.is_cancelled() {
+        if ctx.progress.is_cancelled() {
             break;
         }
 
@@ -165,8 +370,8 @@ fn scan_dir_entries(
                 && find_data.cFileName[1] == b'.' as u16);
 
         if !is_dot && name_len > 0 {
-            let os_name = OsString::from_wide(&find_data.cFileName[..name_len]);
-            let name = os_name.to_string_lossy().into_owned();
+            let name_wide = &find_data.cFileName[..name_len];
+            let name = String::from_utf16_lossy(name_wide);
             let attrs = find_data.dwFileAttributes;
             let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0;
             let is_reparse = (attrs & FILE_ATTR_REPARSE_POINT) != 0;
@@ -182,25 +387,30 @@ fn scan_dir_entries(
 
             if is_dir {
                 local_dirs += 1;
-                let dir_node = DirTreeNode {
+                let batch_idx = batch_nodes.len();
+                batch_nodes.push(FsNode {
+                    id: 0,
+                    parent: Some(parent_id),
                     name,
                     is_dir: true,
                     size: 0,
                     allocated: 0,
+                    file_count: 0,
+                    folder_count: 0,
                     modified,
                     attributes: attrs,
                     is_reparse,
                     is_cloud_offline,
                     is_compressed,
                     children: Vec::new(),
-                };
-                if is_reparse {
-                    // Never traverse into directory junctions/symlinks/mount points (loop & double-count guard).
-                    files.push(dir_node);
-                } else {
-                    let mut child_path = dir_path.to_path_buf();
-                    child_path.push(&os_name);
-                    subdirs.push((dir_node, child_path));
+                });
+                // Never traverse into directory junctions/symlinks/mount points (loop & double-count guard).
+                if !is_reparse {
+                    let mut child_wide = Vec::with_capacity(base_slash_len + name_len);
+                    child_wide.extend_from_slice(dir_wide);
+                    child_wide.push(b'\\' as u16);
+                    child_wide.extend_from_slice(name_wide);
+                    subdir_paths.push((batch_idx, child_wide));
                 }
             } else {
                 let size =
@@ -210,12 +420,12 @@ fn scan_dir_entries(
                     // Never hydrate cloud/OneDrive placeholder files.
                     0
                 } else if is_compressed || is_sparse {
-                    let mut child_path = dir_path.to_path_buf();
-                    child_path.push(&os_name);
-                    let wide_file = to_long_wide_path(&child_path);
+                    scratch.truncate(base_slash_len);
+                    scratch.extend_from_slice(name_wide);
+                    scratch.push(0);
                     let mut high = 0u32;
                     let low = unsafe {
-                        GetCompressedFileSizeW(PCWSTR(wide_file.as_ptr()), Some(&mut high))
+                        GetCompressedFileSizeW(PCWSTR(scratch.as_ptr()), Some(&mut high))
                     };
                     if low != INVALID_FILE_SIZE || unsafe { GetLastError() }.0 == 0 {
                         ((high as u64) << 32) | (low as u64)
@@ -229,11 +439,15 @@ fn scan_dir_entries(
                 local_files += 1;
                 local_bytes = local_bytes.saturating_add(size);
 
-                files.push(DirTreeNode {
+                batch_nodes.push(FsNode {
+                    id: 0,
+                    parent: Some(parent_id),
                     name,
                     is_dir: false,
                     size,
                     allocated,
+                    file_count: 1,
+                    folder_count: 0,
                     modified,
                     attributes: attrs,
                     is_reparse,
@@ -248,128 +462,159 @@ fn scan_dir_entries(
         if next_ok.is_err() {
             let err = unsafe { GetLastError() };
             if err != ERROR_NO_MORE_FILES {
-                progress.errors_count.fetch_add(1, Ordering::Relaxed);
+                ctx.progress.errors_count.fetch_add(1, Ordering::Relaxed);
             }
             break;
         }
     }
 
-    let _ = unsafe { FindClose(handle) };
+    drop(_find_guard);
 
     if local_files > 0 {
-        progress
+        ctx.progress
             .files_scanned
             .fetch_add(local_files, Ordering::Relaxed);
     }
     if local_dirs > 0 {
-        progress
+        ctx.progress
             .dirs_scanned
             .fetch_add(local_dirs, Ordering::Relaxed);
     }
     if local_bytes > 0 {
-        progress
+        ctx.progress
             .bytes_scanned
             .fetch_add(local_bytes, Ordering::Relaxed);
     }
 
-    // Fan out subdirectories across rayon's work-stealing pool.
-    let scanned_subdirs: Vec<DirTreeNode> = if subdirs.len() > 1 {
-        subdirs
-            .into_par_iter()
-            .map(|(mut node, child_path)| {
-                if let Ok(children) = scan_dir_entries(&child_path, cluster_size, progress, false) {
-                    node.children = children;
-                }
-                node
-            })
-            .collect()
-    } else {
-        subdirs
-            .into_iter()
-            .map(|(mut node, child_path)| {
-                if let Ok(children) = scan_dir_entries(&child_path, cluster_size, progress, false) {
-                    node.children = children;
-                }
-                node
-            })
-            .collect()
-    };
+    // Acquire arena lock ONCE for the entire directory batch.
+    let mut recurse_targets: Vec<(NodeId, Vec<u16>)> = Vec::with_capacity(subdir_paths.len());
+    if !batch_nodes.is_empty() {
+        let mut nodes = ctx
+            .arena
+            .lock()
+            .map_err(|_| "Scanner arena mutex poisoned".to_string())?;
+        let base_id = nodes.len();
+        let count = batch_nodes.len();
+        nodes.reserve(count);
 
-    let mut combined = Vec::with_capacity(files.len() + scanned_subdirs.len());
-    combined.extend(scanned_subdirs);
-    combined.extend(files);
-    Ok(combined)
+        for (offset, mut node) in batch_nodes.into_iter().enumerate() {
+            node.id = base_id + offset;
+            node.parent = Some(parent_id);
+            nodes.push(node);
+        }
+        if let Some(parent) = nodes.get_mut(parent_id) {
+            parent.children.reserve(count);
+            for id in base_id..base_id + count {
+                parent.children.push(id);
+            }
+        }
+
+        for (batch_idx, child_wide) in subdir_paths {
+            recurse_targets.push((base_id + batch_idx, child_wide));
+        }
+    }
+
+    // Emit initial snapshot immediately once root's top-level entries are discovered,
+    // or whenever the adaptive streaming interval elapses.
+    ctx.maybe_emit_snapshot(is_root && !recurse_targets.is_empty());
+
+    // Fan out subdirectories across rayon's work-stealing pool.
+    if recurse_targets.len() > 1 {
+        recurse_targets
+            .into_par_iter()
+            .for_each(|(child_id, child_wide)| {
+                let _ = scan_dir_live_win32(child_id, &child_wide, ctx, false);
+            });
+    } else {
+        for (child_id, child_wide) in recurse_targets {
+            let _ = scan_dir_live_win32(child_id, &child_wide, ctx, false);
+        }
+    }
+
+    Ok(())
 }
 
+/// Converts a filesystem path into a normalized Win32 extended-length UTF-16 base path
+/// (without trailing backslash or NUL terminator):
+/// - `C:\` -> `\\?\C:`
+/// - `C:\Users\me\` -> `\\?\C:\Users\me`
+/// - `\\server\share\` -> `\\?\UNC\server\share`
 #[cfg(windows)]
-fn to_long_path_string(path: &Path) -> String {
+fn to_long_wide_base(path: &Path) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
     let raw = path.to_string_lossy();
-    if raw.starts_with(r"\\?\") {
-        raw.into_owned()
-    } else if let Some(unc) = raw.strip_prefix(r"\\") {
+    let normalized = raw.replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    let prefixed = if trimmed.starts_with(r"\\?\") {
+        trimmed.to_string()
+    } else if let Some(unc) = trimmed.strip_prefix(r"\\") {
         format!(r"\\?\UNC\{unc}")
     } else {
-        format!(r"\\?\{raw}")
-    }
+        format!(r"\\?\{trimmed}")
+    };
+
+    OsStr::new(&prefixed).encode_wide().collect()
 }
 
 #[cfg(windows)]
-fn to_long_wide_path(path: &Path) -> Vec<u16> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    let s = to_long_path_string(path);
-    OsStr::new(&s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-#[cfg(windows)]
-fn make_long_search_pattern(dir: &Path) -> Vec<u16> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    let mut s = to_long_path_string(dir);
-    if !s.ends_with('\\') {
-        s.push('\\');
+fn display_wide_path(dir_wide: &[u16]) -> String {
+    let s = String::from_utf16_lossy(dir_wide);
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() == 2 && rest.as_bytes()[1] == b':' {
+            format!("{rest}\\")
+        } else {
+            rest.to_string()
+        }
+    } else {
+        s
     }
-    s.push('*');
-    OsStr::new(&s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 #[cfg(not(windows))]
-fn scan_dir_entries(
+fn scan_dir_live_portable(
+    parent_id: NodeId,
     dir_path: &Path,
-    cluster_size: u64,
-    progress: &Arc<ScanProgress>,
+    ctx: &StreamContext<'_>,
     is_root: bool,
-) -> Result<Vec<DirTreeNode>, String> {
+) -> Result<(), String> {
     use std::time::UNIX_EPOCH;
 
-    if progress.is_cancelled() {
-        return Ok(Vec::new());
+    if ctx.progress.is_cancelled() {
+        return Ok(());
     }
+
+    ctx.maybe_update_current_path(|| dir_path.to_string_lossy().into_owned());
+
     let read_dir = match std::fs::read_dir(dir_path) {
         Ok(rd) => rd,
         Err(e) => {
-            progress.errors_count.fetch_add(1, Ordering::Relaxed);
+            ctx.progress.errors_count.fetch_add(1, Ordering::Relaxed);
             if is_root {
                 return Err(format!(
                     "Cannot access directory {}: {e}",
                     dir_path.display()
                 ));
             }
-            return Ok(Vec::new());
+            return Ok(());
         }
     };
 
-    let mut files = Vec::new();
-    let mut subdirs = Vec::new();
+    let mut batch_nodes: Vec<FsNode> = Vec::with_capacity(32);
+    let mut subdir_paths: Vec<(usize, PathBuf)> = Vec::new();
+    let mut local_files = 0u64;
+    let mut local_dirs = 0u64;
+    let mut local_bytes = 0u64;
+
     for entry in read_dir.flatten() {
-        let Ok(meta) = entry.metadata() else {
-            progress.errors_count.fetch_add(1, Ordering::Relaxed);
+        if ctx.progress.is_cancelled() {
+            break;
+        }
+        let Ok(meta) = entry.symlink_metadata() else {
+            ctx.progress.errors_count.fetch_add(1, Ordering::Relaxed);
             continue;
         };
         let is_symlink = meta.file_type().is_symlink();
@@ -382,33 +627,40 @@ fn scan_dir_entries(
             .unwrap_or(0);
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_dir {
-            progress.dirs_scanned.fetch_add(1, Ordering::Relaxed);
-            let node = DirTreeNode {
+            local_dirs += 1;
+            let batch_idx = batch_nodes.len();
+            batch_nodes.push(FsNode {
+                id: 0,
+                parent: Some(parent_id),
                 name,
                 is_dir: true,
                 size: 0,
                 allocated: 0,
+                file_count: 0,
+                folder_count: 0,
                 modified,
                 attributes: FILE_ATTR_DIRECTORY,
                 is_reparse: is_symlink,
                 is_cloud_offline: false,
                 is_compressed: false,
                 children: Vec::new(),
-            };
-            if is_symlink {
-                files.push(node);
-            } else {
-                subdirs.push((node, entry.path()));
+            });
+            if !is_symlink {
+                subdir_paths.push((batch_idx, entry.path()));
             }
         } else {
             let size = meta.len();
-            progress.files_scanned.fetch_add(1, Ordering::Relaxed);
-            progress.bytes_scanned.fetch_add(size, Ordering::Relaxed);
-            files.push(DirTreeNode {
+            local_files += 1;
+            local_bytes = local_bytes.saturating_add(size);
+            batch_nodes.push(FsNode {
+                id: 0,
+                parent: Some(parent_id),
                 name,
                 is_dir: false,
                 size,
-                allocated: round_up_to_cluster(size, cluster_size),
+                allocated: round_up_to_cluster(size, ctx.cluster_size),
+                file_count: 1,
+                folder_count: 0,
                 modified,
                 attributes: 0,
                 is_reparse: is_symlink,
@@ -419,18 +671,60 @@ fn scan_dir_entries(
         }
     }
 
-    let scanned_subdirs: Vec<DirTreeNode> = subdirs
-        .into_par_iter()
-        .map(|(mut node, p)| {
-            if let Ok(children) = scan_dir_entries(&p, cluster_size, progress, false) {
-                node.children = children;
-            }
-            node
-        })
-        .collect();
+    if local_files > 0 {
+        ctx.progress
+            .files_scanned
+            .fetch_add(local_files, Ordering::Relaxed);
+    }
+    if local_dirs > 0 {
+        ctx.progress
+            .dirs_scanned
+            .fetch_add(local_dirs, Ordering::Relaxed);
+    }
+    if local_bytes > 0 {
+        ctx.progress
+            .bytes_scanned
+            .fetch_add(local_bytes, Ordering::Relaxed);
+    }
 
-    let mut combined = Vec::with_capacity(files.len() + scanned_subdirs.len());
-    combined.extend(scanned_subdirs);
-    combined.extend(files);
-    Ok(combined)
+    let mut recurse_targets: Vec<(NodeId, PathBuf)> = Vec::with_capacity(subdir_paths.len());
+    if !batch_nodes.is_empty() {
+        let mut nodes = ctx
+            .arena
+            .lock()
+            .map_err(|_| "Scanner arena mutex poisoned".to_string())?;
+        let base_id = nodes.len();
+        let count = batch_nodes.len();
+        nodes.reserve(count);
+        for (offset, mut node) in batch_nodes.into_iter().enumerate() {
+            node.id = base_id + offset;
+            node.parent = Some(parent_id);
+            nodes.push(node);
+        }
+        if let Some(parent) = nodes.get_mut(parent_id) {
+            parent.children.reserve(count);
+            for id in base_id..base_id + count {
+                parent.children.push(id);
+            }
+        }
+        for (batch_idx, child_path) in subdir_paths {
+            recurse_targets.push((base_id + batch_idx, child_path));
+        }
+    }
+
+    ctx.maybe_emit_snapshot(is_root && !recurse_targets.is_empty());
+
+    if recurse_targets.len() > 1 {
+        recurse_targets
+            .into_par_iter()
+            .for_each(|(child_id, child_path)| {
+                let _ = scan_dir_live_portable(child_id, &child_path, ctx, false);
+            });
+    } else {
+        for (child_id, child_path) in recurse_targets {
+            let _ = scan_dir_live_portable(child_id, &child_path, ctx, false);
+        }
+    }
+
+    Ok(())
 }

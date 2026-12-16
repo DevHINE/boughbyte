@@ -9,7 +9,7 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Command;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND};
     use windows::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
@@ -21,7 +21,7 @@ mod imp {
     use windows::Win32::UI::Shell::{
         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
         SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
-        ShellExecuteExW, ShellExecuteW,
+        ShellExecuteExW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWNORMAL};
     use windows::core::{PCWSTR, w};
@@ -141,12 +141,12 @@ mod imp {
         }
     }
 
-    pub fn relaunch_as_admin(target_path: Option<&Path>) -> Result<(), String> {
+    pub fn relaunch_as_admin(target_path: Option<&Path>) -> Result<bool, String> {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Failed to locate current executable: {e}"))?;
         let exe_wide = to_wide_null(exe.as_os_str());
         let args_wide: Option<Vec<u16>> = target_path.map(|p| {
-            let quoted = format!("\"{}\"", p.to_string_lossy());
+            let quoted = quote_windows_arg(&p.to_string_lossy());
             to_wide_null(OsStr::new(&quoted))
         });
 
@@ -155,24 +155,25 @@ mod imp {
             .map(|v| PCWSTR(v.as_ptr()))
             .unwrap_or(PCWSTR::null());
 
-        let result = unsafe {
-            ShellExecuteW(
-                HWND::default(),
-                w!("runas"),
-                PCWSTR(exe_wide.as_ptr()),
-                params_ptr,
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            hwnd: HWND::default(),
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe_wide.as_ptr()),
+            lpParameters: params_ptr,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
         };
 
-        if (result.0 as isize) > 32 {
-            Ok(())
-        } else {
-            Err(format!(
-                "UAC elevation cancelled or failed (code {})",
-                result.0 as isize
-            ))
+        match unsafe { ShellExecuteExW(&mut sei) } {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                if err.code() == ERROR_CANCELLED.to_hresult() {
+                    Ok(false)
+                } else {
+                    Err(format!("Failed to relaunch as Administrator: {err}"))
+                }
+            }
         }
     }
 
@@ -312,7 +313,7 @@ mod imp {
     pub fn is_elevated() -> bool {
         false
     }
-    pub fn relaunch_as_admin(_target_path: Option<&Path>) -> Result<(), String> {
+    pub fn relaunch_as_admin(_target_path: Option<&Path>) -> Result<bool, String> {
         Err("Admin elevation is only supported on Windows".to_string())
     }
     pub fn open_in_explorer(_path: &Path) -> Result<(), String> {
@@ -329,8 +330,65 @@ mod imp {
     }
 }
 
+/// Quotes a single Windows command-line argument according to `CommandLineToArgvW` rules
+/// so spaces and trailing backslashes (such as `C:\` or `C:\Program Files\Git\`) round-trip intact.
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    // Double any trailing backslashes so the closing quote is not escaped.
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+pub use crate::scanner::context_menu::{
+    is_explorer_context_menu_registered, register_explorer_context_menu,
+    sync_explorer_context_menu, unregister_explorer_context_menu,
+};
 pub(crate) use imp::query_volume_info;
 pub use imp::{
     is_elevated, list_drives, move_to_recycle_bin, open_in_explorer, relaunch_as_admin,
     show_properties,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_windows_arg_handles_spaces_and_trailing_backslashes() {
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\Git"),
+            r#""C:\Program Files\Git""#
+        );
+        assert_eq!(quote_windows_arg(r"C:\"), r#""C:\\""#);
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\Git\"),
+            r#""C:\Program Files\Git\\""#
+        );
+        assert_eq!(
+            quote_windows_arg(r"\\server\share\dir"),
+            r#""\\server\share\dir""#
+        );
+    }
+}

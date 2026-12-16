@@ -3,93 +3,80 @@
 mod ui;
 
 use std::path::PathBuf;
-use ui::BoughByteApp;
+use ui::{AppSettings, BoughByteApp};
 
-fn parse_cli_target() -> Option<PathBuf> {
-    std::env::args_os()
-        .skip(1)
-        .find(|arg| !arg.to_string_lossy().starts_with('-'))
-        .map(PathBuf::from)
+#[derive(Debug, PartialEq, Eq)]
+struct CliArgs {
+    target_path: Option<PathBuf>,
+    no_auto_elevate: bool,
 }
 
-/// Generates a crisp 32×32 geometric RGBA window icon (slate rounded square + teal tree/branch emblem).
+fn normalize_cli_target_arg(arg: std::ffi::OsString) -> PathBuf {
+    let raw = arg.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    // When Windows Explorer invokes `"boughbyte.exe" "%1"` on a drive root like `C:\`,
+    // `\"` escapes the closing quote so argv receives `C:"` -> after trimming `"`, restore `C:\`.
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return PathBuf::from(format!("{trimmed}\\"));
+    }
+    PathBuf::from(trimmed)
+}
+
+fn parse_cli_args_from<I, S>(args: I) -> CliArgs
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut target_path: Option<PathBuf> = None;
+    let mut no_auto_elevate = false;
+
+    for arg in args.into_iter().map(Into::into) {
+        let lossy = arg.to_string_lossy();
+        if lossy.eq_ignore_ascii_case("--no-auto-elevate") {
+            no_auto_elevate = true;
+        } else if !lossy.starts_with('-') && target_path.is_none() {
+            let p = normalize_cli_target_arg(arg);
+            if !p.as_os_str().is_empty() {
+                target_path = Some(p);
+            }
+        }
+    }
+
+    CliArgs {
+        target_path,
+        no_auto_elevate,
+    }
+}
+
+fn parse_cli_args() -> CliArgs {
+    parse_cli_args_from(std::env::args_os().skip(1))
+}
+
+const LOGO_64_RGBA: &[u8] = include_bytes!("../assets/logo_64.rgba");
+
+/// Loads the embedded 64x64 RGBA BoughByte brand icon for the native window & taskbar.
 fn build_window_icon() -> egui::IconData {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-
-    let set_px = |buf: &mut [u8], x: usize, y: usize, col: [u8; 4]| {
-        if x < size && y < size {
-            let idx = (y * size + x) * 4;
-            buf[idx..idx + 4].copy_from_slice(&col);
-        }
-    };
-
-    let bg = [18u8, 24, 34, 255];
-    let border = [56u8, 189, 248, 255];
-    let accent = [56u8, 189, 248, 255];
-    let bright = [186u8, 230, 253, 255];
-
-    // Rounded background tile
-    for y in 0..size {
-        for x in 0..size {
-            let dx = if x < 6 {
-                6 - x
-            } else if x >= size - 6 {
-                x - (size - 7)
-            } else {
-                0
-            };
-            let dy = if y < 6 {
-                6 - y
-            } else if y >= size - 6 {
-                y - (size - 7)
-            } else {
-                0
-            };
-            let dist2 = dx * dx + dy * dy;
-            if dist2 <= 36 {
-                let is_edge = x == 0 || y == 0 || x == size - 1 || y == size - 1 || dist2 >= 26;
-                set_px(&mut rgba, x, y, if is_edge { border } else { bg });
-            }
-        }
-    }
-
-    // Vertical trunk
-    for y in 7..25 {
-        set_px(&mut rgba, 15, y, accent);
-        set_px(&mut rgba, 16, y, accent);
-    }
-
-    // Left branch
-    for i in 0..7 {
-        set_px(&mut rgba, 15 - i, 18 - i, accent);
-        set_px(&mut rgba, 14 - i, 18 - i, accent);
-    }
-
-    // Right branch
-    for i in 0..8 {
-        set_px(&mut rgba, 16 + i, 15 - i, bright);
-        set_px(&mut rgba, 17 + i, 15 - i, bright);
-    }
-
-    // Leaf nodes
-    for &(cx, cy) in &[(15usize, 7usize), (8, 11), (23, 8)] {
-        for dy in 0..3 {
-            for dx in 0..3 {
-                set_px(&mut rgba, cx + dx - 1, cy + dy - 1, bright);
-            }
-        }
-    }
-
+    debug_assert_eq!(LOGO_64_RGBA.len(), 64 * 64 * 4);
     egui::IconData {
-        rgba,
-        width: size as u32,
-        height: size as u32,
+        rgba: LOGO_64_RGBA.to_vec(),
+        width: 64,
+        height: 64,
     }
 }
 
 fn main() -> eframe::Result<()> {
-    let initial_path = parse_cli_target();
+    let cli = parse_cli_args();
+
+    // Auto-elevate seamlessly before opening the window if user chose "Always Run as Administrator".
+    // If user declines UAC (`Ok(false)`), continue launching normally without nagging in a loop.
+    if !boughbyte::scanner::is_elevated() && !cli.no_auto_elevate {
+        let settings = AppSettings::load();
+        if settings.always_run_as_admin
+            && let Ok(true) = boughbyte::scanner::relaunch_as_admin(cli.target_path.as_deref())
+        {
+            return Ok(());
+        }
+    }
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -100,9 +87,37 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let initial_path = cli.target_path;
     eframe::run_native(
         "BoughByte",
         native_options,
         Box::new(move |_cc| Ok(Box::new(BoughByteApp::new(initial_path)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_args_parse_target_and_no_auto_elevate_flag() {
+        let empty = parse_cli_args_from(Vec::<&str>::new());
+        assert_eq!(empty.target_path, None);
+        assert!(!empty.no_auto_elevate);
+
+        let with_path = parse_cli_args_from([r"C:\Program Files\Git"]);
+        assert_eq!(
+            with_path.target_path,
+            Some(PathBuf::from(r"C:\Program Files\Git"))
+        );
+        assert!(!with_path.no_auto_elevate);
+
+        let both = parse_cli_args_from(["--no-auto-elevate", r"D:\Data\report.csv"]);
+        assert_eq!(both.target_path, Some(PathBuf::from(r"D:\Data\report.csv")));
+        assert!(both.no_auto_elevate);
+
+        // Windows Explorer `"%1"` on drive root `C:\` arrives as `C:"` due to `\"` escaping
+        let explorer_drive = parse_cli_args_from([r#"C:""#]);
+        assert_eq!(explorer_drive.target_path, Some(PathBuf::from(r"C:\")));
+    }
 }

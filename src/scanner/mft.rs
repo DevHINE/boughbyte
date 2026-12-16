@@ -1,11 +1,13 @@
 use crate::model::{
     FILE_ATTR_COMPRESSED, FILE_ATTR_DIRECTORY, FILE_ATTR_OFFLINE, FILE_ATTR_RECALL_ON_DATA_ACCESS,
     FILE_ATTR_RECALL_ON_OPEN, FILE_ATTR_REPARSE_POINT, FsNode, NodeId, ScanEngineKind,
-    ScanProgress, ScanStats, ScanTree, filetime_to_unix_secs,
+    ScanProgress, ScanStats, ScanTree, SortColumn, SortDir, filetime_to_unix_secs,
 };
+use crate::scanner::analytics::compute_analytics;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 const MFT_ROOT_RECORD: u64 = 5;
 const FILE_SIGNATURE: &[u8; 4] = b"FILE";
@@ -19,6 +21,13 @@ const ATTR_FLAG_SPARSE: u16 = 0x8000;
 
 const MFT_FLAG_IN_USE: u16 = 0x0001;
 const MFT_FLAG_DIRECTORY: u16 = 0x0002;
+
+#[cfg(windows)]
+const MFT_READ_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(windows)]
+const MFT_FIRST_SNAPSHOT_MS: u64 = 80;
+const MFT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 150;
+const MFT_MAX_SNAPSHOT_INTERVAL_MS: u64 = 650;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MftNameLink {
@@ -156,10 +165,11 @@ pub(crate) fn parse_mft_record(
     let mut modified = 0i64;
     let mut attributes = if is_dir { FILE_ATTR_DIRECTORY } else { 0 };
     let mut is_compressed = false;
-    let mut links: Vec<MftNameLink> = Vec::new();
+    let mut links: Vec<MftNameLink> = Vec::with_capacity(2);
     let mut fn_fallback_size = 0u64;
     let mut fn_fallback_alloc = 0u64;
     let mut data_runs = Vec::new();
+    let mut utf16_stack = [0u16; 255];
 
     let mut pos = first_attr_offset;
     while pos + 16 <= used_size {
@@ -217,14 +227,18 @@ pub(crate) fn parse_mft_record(
                     let namespace = record[val_off + 65];
                     let name_start = val_off + 66;
                     let name_byte_len = name_chars * 2;
-                    if name_chars > 0 && name_start + name_byte_len <= pos + attr_len {
-                        let utf16: Vec<u16> = record[name_start..name_start + name_byte_len]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        let name = String::from_utf16_lossy(&utf16);
+                    if name_chars > 0
+                        && name_chars <= utf16_stack.len()
+                        && name_start + name_byte_len <= pos + attr_len
+                    {
+                        for (dst, chunk) in utf16_stack[..name_chars].iter_mut().zip(
+                            record[name_start..name_start + name_byte_len]
+                                .as_chunks::<2>()
+                                .0,
+                        ) {
+                            *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        }
+                        let name = String::from_utf16_lossy(&utf16_stack[..name_chars]);
                         upsert_name_link(
                             &mut links,
                             MftNameLink {
@@ -341,8 +355,9 @@ fn upsert_name_link(links: &mut Vec<MftNameLink>, candidate: MftNameLink) {
     }
 }
 
-/// Builds a `ScanTree` from parsed MFT records starting at `target_root_path` (drive root or subpath).
+/// Builds a `ScanTree` from a HashMap of parsed MFT records starting at `root_path`.
 /// Deduplicates hardlink physical allocation by MFT record number so disk usage is never double-counted.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_tree_from_mft(
     mut records: HashMap<u64, ParsedMftRecord>,
     extensions: Vec<ParsedMftRecord>,
@@ -352,24 +367,7 @@ pub(crate) fn build_tree_from_mft(
     // Merge extension MFT records into their base records (for files with $ATTRIBUTE_LIST).
     for ext in extensions {
         if let Some(base) = records.get_mut(&ext.base_record_ref) {
-            for link in ext.links {
-                upsert_name_link(&mut base.links, link);
-            }
-            if !base.is_dir && ext.has_data && !base.has_data {
-                base.size = ext.size;
-                base.allocated = if base.is_cloud_offline {
-                    0
-                } else {
-                    ext.allocated
-                };
-                base.has_data = true;
-            }
-            base.is_compressed |= ext.is_compressed;
-            base.is_reparse |= ext.is_reparse;
-            base.is_cloud_offline |= ext.is_cloud_offline;
-            if base.is_cloud_offline {
-                base.allocated = 0;
-            }
+            merge_extension_into_base(base, ext);
         }
     }
 
@@ -392,8 +390,11 @@ pub(crate) fn build_tree_from_mft(
         }
     }
 
-    // Resolve target start record by walking path components relative to drive root.
-    let target_record = resolve_target_mft_record(&children_map, &records, root_path)?;
+    let target_record = resolve_target_mft_record_with(
+        &children_map,
+        |rec_id| records.get(&rec_id).is_some_and(|r| r.is_reparse),
+        root_path,
+    )?;
 
     let mut tree = ScanTree::new(root_path.to_path_buf(), stats);
     let mut allocated_seen: HashSet<u64> = HashSet::with_capacity(records.len());
@@ -460,11 +461,215 @@ pub(crate) fn build_tree_from_mft(
     Ok(tree)
 }
 
-fn resolve_target_mft_record(
-    children_map: &HashMap<u64, Vec<(u64, String)>>,
-    records: &HashMap<u64, ParsedMftRecord>,
+fn merge_extension_into_base(base: &mut ParsedMftRecord, ext: ParsedMftRecord) {
+    for link in ext.links {
+        upsert_name_link(&mut base.links, link);
+    }
+    if !base.is_dir && ext.has_data && !base.has_data {
+        base.size = ext.size;
+        base.allocated = if base.is_cloud_offline {
+            0
+        } else {
+            ext.allocated
+        };
+        base.has_data = true;
+    }
+    base.is_compressed |= ext.is_compressed;
+    base.is_reparse |= ext.is_reparse;
+    base.is_cloud_offline |= ext.is_cloud_offline;
+    if base.is_cloud_offline {
+        base.allocated = 0;
+    }
+}
+
+pub(crate) struct MftStreamState<'a, F> {
+    pub started: Instant,
+    pub emit_snapshots: bool,
+    pub next_snapshot_ms: u64,
+    pub on_snapshot: &'a F,
+}
+
+/// Dense-vector MFT tree assembly with zero-hash lookups and optional progressive snapshot streaming.
+pub(crate) fn build_tree_from_dense_mft<F>(
+    records: &mut [Option<ParsedMftRecord>],
+    extensions: Vec<ParsedMftRecord>,
     root_path: &Path,
-) -> Result<u64, String> {
+    stats: ScanStats,
+    stream: &mut MftStreamState<'_, F>,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
+    for ext in extensions {
+        if let Some(Some(base)) = records.get_mut(ext.base_record_ref as usize) {
+            merge_extension_into_base(base, ext);
+        }
+    }
+
+    let mut children_map: HashMap<u64, Vec<(u64, String)>> =
+        HashMap::with_capacity((records.len() / 8).max(16));
+    let mut active_count = 0usize;
+    for rec in records.iter().flatten() {
+        if rec.record_num < 16 {
+            continue;
+        }
+        active_count += 1;
+        for link in &rec.links {
+            if link.parent_ref == rec.record_num {
+                continue;
+            }
+            children_map
+                .entry(link.parent_ref)
+                .or_default()
+                .push((rec.record_num, link.name.clone()));
+        }
+    }
+
+    assemble_tree_from_dense(
+        records,
+        &children_map,
+        root_path,
+        stats,
+        active_count,
+        stream,
+    )
+}
+
+fn assemble_tree_from_dense<F>(
+    records: &[Option<ParsedMftRecord>],
+    children_map: &HashMap<u64, Vec<(u64, String)>>,
+    root_path: &Path,
+    stats: ScanStats,
+    estimated_nodes: usize,
+    stream: &mut MftStreamState<'_, F>,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
+    let target_record = resolve_target_mft_record_with(
+        children_map,
+        |rec_id| {
+            records
+                .get(rec_id as usize)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|r| r.is_reparse)
+        },
+        root_path,
+    )?;
+
+    let mut tree = ScanTree::new(root_path.to_path_buf(), stats);
+    if estimated_nodes > 16 {
+        tree.nodes.reserve(estimated_nodes.min(2_500_000));
+    }
+
+    let rec_len = records.len();
+    let mut allocated_seen = vec![false; rec_len];
+    let mut visited_dirs = vec![false; rec_len];
+    if (target_record as usize) < rec_len {
+        visited_dirs[target_record as usize] = true;
+    }
+
+    let mut stack: Vec<(NodeId, u64)> = Vec::with_capacity(1024);
+    stack.push((tree.root, target_record));
+    let mut dirs_processed = 0usize;
+
+    while let Some((parent_node_id, parent_mft)) = stack.pop() {
+        let Some(children) = children_map.get(&parent_mft) else {
+            continue;
+        };
+        for (child_mft, name) in children {
+            let idx = *child_mft as usize;
+            let Some(rec) = records.get(idx).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+
+            if rec.is_dir {
+                let node = FsNode {
+                    id: 0,
+                    parent: Some(parent_node_id),
+                    name: name.clone(),
+                    is_dir: true,
+                    size: 0,
+                    allocated: 0,
+                    file_count: 0,
+                    folder_count: 0,
+                    modified: rec.modified,
+                    attributes: rec.attributes,
+                    is_reparse: rec.is_reparse,
+                    is_cloud_offline: rec.is_cloud_offline,
+                    is_compressed: rec.is_compressed,
+                    children: Vec::new(),
+                };
+                let new_id = tree.add_node(parent_node_id, node);
+                if !rec.is_reparse && idx < rec_len && !visited_dirs[idx] {
+                    visited_dirs[idx] = true;
+                    stack.push((new_id, *child_mft));
+                }
+            } else {
+                let first_link = if idx < rec_len {
+                    let prev = allocated_seen[idx];
+                    allocated_seen[idx] = true;
+                    !prev
+                } else {
+                    true
+                };
+                let allocated = if first_link { rec.allocated } else { 0 };
+                let node = FsNode {
+                    id: 0,
+                    parent: Some(parent_node_id),
+                    name: name.clone(),
+                    is_dir: false,
+                    size: rec.size,
+                    allocated,
+                    file_count: 1,
+                    folder_count: 0,
+                    modified: rec.modified,
+                    attributes: rec.attributes,
+                    is_reparse: rec.is_reparse,
+                    is_cloud_offline: rec.is_cloud_offline,
+                    is_compressed: rec.is_compressed,
+                    children: Vec::new(),
+                };
+                tree.add_node(parent_node_id, node);
+            }
+        }
+
+        dirs_processed += 1;
+        if stream.emit_snapshots && dirs_processed.is_multiple_of(512) && !stack.is_empty() {
+            let elapsed = stream.started.elapsed().as_millis() as u64;
+            if elapsed >= stream.next_snapshot_ms {
+                let snap_started = Instant::now();
+                let mut snap = tree.clone();
+                snap.stats.elapsed_ms = elapsed;
+                snap.stats.is_partial = true;
+                snap.recompute_aggregates();
+                snap.sort_children(SortColumn::Allocated, SortDir::Desc);
+                snap.analytics = compute_analytics(&snap);
+                (stream.on_snapshot)(snap);
+                let build_ms = snap_started.elapsed().as_millis() as u64;
+                let delay = build_ms
+                    .saturating_mul(4)
+                    .clamp(MFT_MIN_SNAPSHOT_INTERVAL_MS, MFT_MAX_SNAPSHOT_INTERVAL_MS);
+                stream.next_snapshot_ms = stream
+                    .started
+                    .elapsed()
+                    .as_millis()
+                    .saturating_add(delay as u128) as u64;
+            }
+        }
+    }
+
+    Ok(tree)
+}
+
+fn resolve_target_mft_record_with<F>(
+    children_map: &HashMap<u64, Vec<(u64, String)>>,
+    is_reparse: F,
+    root_path: &Path,
+) -> Result<u64, String>
+where
+    F: Fn(u64) -> bool,
+{
     let raw = root_path.to_string_lossy();
     let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     let rest = if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
@@ -490,7 +695,7 @@ fn resolve_target_mft_record(
             }
         });
         let next = found.ok_or_else(|| format!("Path component not found in MFT: {component}"))?;
-        if records.get(&next).is_some_and(|r| r.is_reparse) {
+        if is_reparse(next) {
             return Err("Target subpath traverses a reparse point; use Win32 scanner".to_string());
         }
         cur = next;
@@ -498,13 +703,39 @@ fn resolve_target_mft_record(
     Ok(cur)
 }
 
-#[cfg(windows)]
+/// Direct NTFS MFT scan without intermediate snapshots.
 pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
+    scan_ntfs_mft_impl(root, progress, false, &|_| {})
+}
+
+/// Direct NTFS MFT scan with 4 MB aligned sequential reads, parallel chunk parsing,
+/// pre-allocated dense record storage, and progressive live `ScanTree` snapshots.
+pub fn try_scan_mft_streaming<F>(
+    root: &Path,
+    progress: Arc<ScanProgress>,
+    on_snapshot: F,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
+    scan_ntfs_mft_impl(root, progress, true, &on_snapshot)
+}
+
+#[cfg(windows)]
+fn scan_ntfs_mft_impl<F>(
+    root: &Path,
+    progress: Arc<ScanProgress>,
+    emit_snapshots: bool,
+    on_snapshot: &F,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
     use crate::scanner::shell::query_volume_info;
+    use rayon::prelude::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::Ordering;
-    use std::time::Instant;
     use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_BEGIN, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -613,14 +844,21 @@ pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTre
         }
     };
 
+    // Pre-allocate dense record table from MftValidDataLength / record_size.
     let estimated_records = (mft_valid_len / record_size as u64) as usize;
-    let mut records: HashMap<u64, ParsedMftRecord> =
-        HashMap::with_capacity(estimated_records.min(2_000_000));
-    let mut extension_records: Vec<ParsedMftRecord> = Vec::new();
+    let mut records: Vec<Option<ParsedMftRecord>> =
+        Vec::with_capacity(estimated_records.min(2_500_000));
+    let mut extension_records: Vec<ParsedMftRecord> =
+        Vec::with_capacity((estimated_records / 64).min(65_536));
+    let mut live_children: HashMap<u64, Vec<(u64, String)>> = if emit_snapshots {
+        HashMap::with_capacity((estimated_records / 8).clamp(64, 250_000))
+    } else {
+        HashMap::new()
+    };
 
-    // 2 MB chunk buffer aligned to cluster_size and record_size.
+    // 4 MB chunk buffer aligned to cluster_size, record_size, and sector_size.
     let align = (cluster_size as usize).max(record_size).max(sector_size);
-    let chunk_cap = ((2 * 1024 * 1024) / align).max(1) * align;
+    let chunk_cap = (MFT_READ_BUFFER_BYTES / align).max(1) * align;
     let mut buf = vec![0u8; chunk_cap];
 
     let mut current_record_num = 0u64;
@@ -628,6 +866,7 @@ pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTre
     let mut files_count = 0u64;
     let mut dirs_count = 0u64;
     let mut bytes_count = 0u64;
+    let mut next_snapshot_ms = MFT_FIRST_SNAPSHOT_MS;
 
     progress.set_current_path(format!("Reading NTFS MFT on {drive_letter}:\\ ..."));
 
@@ -648,8 +887,7 @@ pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTre
         while extent_done < to_read_extent && !progress.is_cancelled() {
             let want = ((to_read_extent - extent_done) as usize).min(buf.len());
             // Round up to sector boundary for raw volume reads.
-            let aligned_want = want.div_ceil(sector_size) * sector_size;
-            let aligned_want = aligned_want.min(buf.len());
+            let aligned_want = (want.div_ceil(sector_size) * sector_size).min(buf.len());
 
             let mut nread = 0u32;
             if unsafe {
@@ -667,17 +905,23 @@ pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTre
             }
             let valid_bytes = (nread as usize).min(want);
             let record_count = valid_bytes / record_size;
+            let parse_bytes = record_count * record_size;
+            let base_rec_id = current_record_num;
 
-            for i in 0..record_count {
-                let start = i * record_size;
-                let end = start + record_size;
-                let rec_id = current_record_num;
-                current_record_num += 1;
+            // Parse the 4 MB chunk in parallel across all CPU cores!
+            let parsed_chunk: Vec<Option<ParsedMftRecord>> = buf[..parse_bytes]
+                .par_chunks_mut(record_size)
+                .enumerate()
+                .map(|(i, slot)| parse_mft_record(slot, base_rec_id + i as u64, sector_size, false))
+                .collect();
 
-                if let Some(parsed) =
-                    parse_mft_record(&mut buf[start..end], rec_id, sector_size, false)
-                {
+            current_record_num += record_count as u64;
+            records.reserve(record_count);
+
+            for parsed_opt in parsed_chunk {
+                if let Some(parsed) = parsed_opt {
                     if parsed.base_record_ref != 0 {
+                        records.push(None);
                         extension_records.push(parsed);
                     } else {
                         if parsed.is_dir {
@@ -686,23 +930,88 @@ pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTre
                             files_count += 1;
                             bytes_count = bytes_count.saturating_add(parsed.size);
                         }
-                        records.insert(rec_id, parsed);
+                        if emit_snapshots && parsed.record_num >= 16 {
+                            for link in &parsed.links {
+                                if link.parent_ref != parsed.record_num {
+                                    live_children
+                                        .entry(link.parent_ref)
+                                        .or_default()
+                                        .push((parsed.record_num, link.name.clone()));
+                                }
+                            }
+                        }
+                        records.push(Some(parsed));
                     }
+                } else {
+                    records.push(None);
                 }
             }
 
-            extent_done += (record_count * record_size) as u64;
-            total_bytes_read += (record_count * record_size) as u64;
+            extent_done += parse_bytes as u64;
+            total_bytes_read += parse_bytes as u64;
 
             progress.files_scanned.store(files_count, Ordering::Relaxed);
             progress.dirs_scanned.store(dirs_count, Ordering::Relaxed);
             progress.bytes_scanned.store(bytes_count, Ordering::Relaxed);
+
+            // Emit progressive live snapshot during MFT streaming so folders fill in live!
+            if emit_snapshots && !progress.is_cancelled() {
+                let elapsed = started.elapsed().as_millis() as u64;
+                if elapsed >= next_snapshot_ms {
+                    let snap_started = Instant::now();
+                    let partial_stats = ScanStats {
+                        elapsed_ms: elapsed,
+                        engine: ScanEngineKind::NtfsMft,
+                        cluster_size,
+                        fs_name: fs_name.clone(),
+                        drive_total_bytes,
+                        drive_free_bytes,
+                        error_count: 0,
+                        root_path: root.to_path_buf(),
+                        is_partial: true,
+                    };
+                    let noop = |_: ScanTree| {};
+                    let mut snap_stream = MftStreamState {
+                        started,
+                        emit_snapshots: false,
+                        next_snapshot_ms: u64::MAX,
+                        on_snapshot: &noop,
+                    };
+                    if let Ok(mut snap) = assemble_tree_from_dense(
+                        &records,
+                        &live_children,
+                        root,
+                        partial_stats,
+                        (files_count + dirs_count) as usize,
+                        &mut snap_stream,
+                    ) {
+                        snap.recompute_aggregates();
+                        snap.sort_children(SortColumn::Allocated, SortDir::Desc);
+                        snap.analytics = compute_analytics(&snap);
+                        on_snapshot(snap);
+                    }
+                    let build_ms = snap_started.elapsed().as_millis() as u64;
+                    let delay = build_ms
+                        .saturating_mul(4)
+                        .clamp(MFT_MIN_SNAPSHOT_INTERVAL_MS, MFT_MAX_SNAPSHOT_INTERVAL_MS);
+                    next_snapshot_ms =
+                        started.elapsed().as_millis().saturating_add(delay as u128) as u64;
+                }
+            }
         }
     }
 
     if progress.is_cancelled() {
         return Err("Scan cancelled".to_string());
     }
+
+    // Free incremental live map before final clean assembly.
+    drop(live_children);
+
+    progress.set_current_path(format!(
+        "Assembling directory tree for {} ...",
+        root.display()
+    ));
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let stats = ScanStats {
@@ -714,13 +1023,28 @@ pub fn scan_ntfs_mft(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTre
         drive_free_bytes,
         error_count: 0,
         root_path: root.to_path_buf(),
+        is_partial: false,
     };
 
-    build_tree_from_mft(records, extension_records, root, stats)
+    let mut stream = MftStreamState {
+        started,
+        emit_snapshots,
+        next_snapshot_ms,
+        on_snapshot,
+    };
+    build_tree_from_dense_mft(&mut records, extension_records, root, stats, &mut stream)
 }
 
 #[cfg(not(windows))]
-pub fn scan_ntfs_mft(_root: &Path, _progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
+fn scan_ntfs_mft_impl<F>(
+    _root: &Path,
+    _progress: Arc<ScanProgress>,
+    _emit_snapshots: bool,
+    _on_snapshot: &F,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
     Err("Direct NTFS MFT scanning is only supported on Windows".to_string())
 }
 
@@ -959,5 +1283,102 @@ mod tests {
         // Physical allocated space counted ONCE across both hardlinks!
         assert_eq!(tree.root_node().allocated, 12_288);
         assert_eq!(tree.root_node().file_count, 2);
+    }
+
+    #[test]
+    fn dense_mft_assembly_deduplicates_hardlinks_and_guards_reparse() {
+        let mut dense: Vec<Option<ParsedMftRecord>> = vec![None; 40];
+        dense[20] = Some(ParsedMftRecord {
+            record_num: 20,
+            base_record_ref: 0,
+            is_dir: true,
+            size: 0,
+            allocated: 0,
+            has_data: false,
+            modified: 100,
+            attributes: FILE_ATTR_DIRECTORY,
+            is_compressed: false,
+            is_reparse: false,
+            is_cloud_offline: false,
+            links: vec![MftNameLink {
+                parent_ref: 5,
+                name: "DirA".into(),
+                namespace: 3,
+            }],
+            data_runs: vec![],
+        });
+        dense[21] = Some(ParsedMftRecord {
+            record_num: 21,
+            base_record_ref: 0,
+            is_dir: true,
+            size: 0,
+            allocated: 0,
+            has_data: false,
+            modified: 100,
+            attributes: FILE_ATTR_DIRECTORY | FILE_ATTR_REPARSE_POINT,
+            is_compressed: false,
+            is_reparse: true,
+            is_cloud_offline: false,
+            links: vec![MftNameLink {
+                parent_ref: 5,
+                name: "Junction".into(),
+                namespace: 3,
+            }],
+            data_runs: vec![],
+        });
+        dense[30] = Some(ParsedMftRecord {
+            record_num: 30,
+            base_record_ref: 0,
+            is_dir: false,
+            size: 8_000,
+            allocated: 8_192,
+            has_data: true,
+            modified: 500,
+            attributes: 0,
+            is_compressed: false,
+            is_reparse: false,
+            is_cloud_offline: false,
+            links: vec![
+                MftNameLink {
+                    parent_ref: 20,
+                    name: "a.bin".into(),
+                    namespace: 3,
+                },
+                MftNameLink {
+                    parent_ref: 20,
+                    name: "b.bin".into(),
+                    namespace: 3,
+                },
+                // Child under reparse dir should NOT be descended into
+                MftNameLink {
+                    parent_ref: 21,
+                    name: "inside_junction.bin".into(),
+                    namespace: 3,
+                },
+            ],
+            data_runs: vec![],
+        });
+
+        let noop = |_: ScanTree| {};
+        let mut stream = MftStreamState {
+            started: Instant::now(),
+            emit_snapshots: false,
+            next_snapshot_ms: u64::MAX,
+            on_snapshot: &noop,
+        };
+        let mut tree = build_tree_from_dense_mft(
+            &mut dense,
+            vec![],
+            Path::new(r"C:\"),
+            ScanStats::default(),
+            &mut stream,
+        )
+        .expect("dense tree built");
+        tree.recompute_aggregates();
+
+        // Only a.bin + b.bin counted; junction not traversed; hardlink allocated counted ONCE!
+        assert_eq!(tree.root_node().file_count, 2);
+        assert_eq!(tree.root_node().folder_count, 2);
+        assert_eq!(tree.root_node().allocated, 8_192);
     }
 }

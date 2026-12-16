@@ -29,7 +29,7 @@ pub fn show_status_bar(
 
     Frame::NONE
         .fill(palette.bg_toolbar)
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(12, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -38,26 +38,38 @@ pub fn show_status_bar(
                 if is_scanning {
                     if let Some(snap) = progress {
                         ui.label(
+                            RichText::new("Scanning")
+                                .strong()
+                                .size(11.5)
+                                .color(palette.accent),
+                        );
+                        ui.label(
                             RichText::new(format!(
-                                "Scanning... {} files  •  {} folders  •  {}",
+                                "{} files  •  {} folders  •  {}",
                                 format_count(snap.files_scanned),
                                 format_count(snap.dirs_scanned),
                                 format_bytes(snap.bytes_scanned, SizeUnit::Auto),
                             ))
+                            .monospace()
                             .size(11.5)
                             .color(palette.text_primary),
                         );
                         if !snap.current_path.is_empty() {
                             toolbar_divider(ui, palette, 14.0);
+                            let max_chars =
+                                ((ui.available_width() / 6.5) as usize).clamp(24, 120);
                             ui.label(
-                                RichText::new(&snap.current_path)
-                                    .size(11.5)
-                                    .color(palette.text_muted),
+                                RichText::new(crate::ui::theme::truncate_middle(
+                                    &snap.current_path,
+                                    max_chars,
+                                ))
+                                .size(11.5)
+                                .color(palette.text_muted),
                             );
                         }
                     } else {
                         ui.label(
-                            RichText::new("Initializing scan...")
+                            RichText::new("Starting scan...")
                                 .size(11.5)
                                 .color(palette.text_secondary),
                         );

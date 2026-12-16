@@ -16,9 +16,7 @@ pub enum ChartsAction {
     None,
     RevealInTree(NodeId),
     OpenInExplorer(NodeId),
-    CopyFullPath(NodeId),
-    ShowProperties(NodeId),
-    RequestRecycleBin(NodeId),
+    ShowNativeContextMenu(NodeId),
 }
 
 pub fn show_extensions_tab(
@@ -277,7 +275,7 @@ pub fn show_top_files_tab(
 
     let total_w = ui.available_width();
     let w_rank = 32.0;
-    let w_mod = if total_w >= 540.0 { 108.0 } else { 0.0 };
+    let w_mod = if total_w >= 560.0 { 134.0 } else { 0.0 };
     let w_alloc = 84.0;
     let w_size = 84.0;
     let w_name = (total_w - w_rank - w_size - w_alloc - w_mod).max(120.0);
@@ -436,38 +434,12 @@ pub fn show_top_files_tab(
                     action = ChartsAction::OpenInExplorer(nid);
                 } else if resp.clicked() {
                     action = ChartsAction::RevealInTree(nid);
+                } else if resp.secondary_clicked() {
+                    action = ChartsAction::ShowNativeContextMenu(nid);
                 }
 
-                resp.context_menu(|ui| {
-                    ui.set_min_width(170.0);
-                    if ui.button("Reveal in Tree").clicked() {
-                        action = ChartsAction::RevealInTree(nid);
-                        ui.close_menu();
-                    }
-                    if ui.button("Open in Explorer").clicked() {
-                        action = ChartsAction::OpenInExplorer(nid);
-                        ui.close_menu();
-                    }
-                    if ui.button("Copy Full Path").clicked() {
-                        action = ChartsAction::CopyFullPath(nid);
-                        ui.close_menu();
-                    }
-                    if ui.button("Properties").clicked() {
-                        action = ChartsAction::ShowProperties(nid);
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui
-                        .button(RichText::new("Move to Recycle Bin...").color(palette.danger))
-                        .clicked()
-                    {
-                        action = ChartsAction::RequestRecycleBin(nid);
-                        ui.close_menu();
-                    }
-                });
-
                 resp.on_hover_text(format!(
-                    "{}\nSize: {}  •  Allocated: {}\nModified: {}\nClick to locate in tree  •  Right-click for actions",
+                    "{}\nSize: {}  •  Allocated: {}\nModified: {}\nClick to locate in tree  •  Right-click for Windows menu",
                     entry.full_path.display(),
                     format_bytes(entry.size, size_unit),
                     format_bytes(entry.allocated, size_unit),

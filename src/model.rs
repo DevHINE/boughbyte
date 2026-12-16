@@ -121,6 +121,9 @@ pub struct ScanStats {
     pub drive_free_bytes: u64,
     pub error_count: u64,
     pub root_path: PathBuf,
+    /// `true` for live intermediate streaming snapshots; `false` once scanning has finished.
+    #[serde(default)]
+    pub is_partial: bool,
 }
 
 impl Default for ScanStats {
@@ -134,6 +137,7 @@ impl Default for ScanStats {
             drive_free_bytes: 0,
             error_count: 0,
             root_path: PathBuf::new(),
+            is_partial: false,
         }
     }
 }
@@ -234,6 +238,21 @@ impl DriveInfo {
             (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
         }
     }
+
+    /// Human-friendly display name for a drive root node (e.g. `"C:\\ (OS)"` or `"C:\\"`).
+    pub fn display_name(&self) -> String {
+        let base = if self.letter.is_ascii_alphabetic() {
+            format!("{}:\\", self.letter.to_ascii_uppercase())
+        } else {
+            self.path.to_string_lossy().to_string()
+        };
+        let label = self.label.trim();
+        if label.is_empty() {
+            base
+        } else {
+            format!("{base} ({label})")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +323,12 @@ pub struct ScanTree {
     pub root_path: PathBuf,
     pub stats: ScanStats,
     pub analytics: ScanAnalytics,
+    /// `true` when `root` is a synthetic virtual container (e.g. `This PC (All Disks)`).
+    #[serde(default)]
+    pub is_virtual_root: bool,
+    /// Maps mounted child root `NodeId`s (e.g. `C:\`, `D:\`) to their real filesystem base paths.
+    #[serde(default)]
+    pub virtual_mount_paths: Vec<(NodeId, PathBuf)>,
 }
 
 impl ScanTree {
@@ -338,7 +363,106 @@ impl ScanTree {
             root_path,
             stats,
             analytics: ScanAnalytics::default(),
+            is_virtual_root: false,
+            virtual_mount_paths: Vec::new(),
         }
+    }
+
+    /// Creates an immediate live `This PC (All Disks)` virtual root tree seeded with every drive
+    /// so the UI can render all drives immediately before the first scanner snapshot arrives.
+    pub fn new_virtual_root(drives: &[DriveInfo]) -> Self {
+        let drive_total_bytes = drives
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.total_bytes));
+        let drive_free_bytes = drives
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.free_bytes));
+        let cluster_size = drives
+            .first()
+            .map(|d| d.cluster_size)
+            .filter(|&c| c > 0)
+            .unwrap_or(4096);
+
+        let root_path = PathBuf::from("This PC");
+        let stats = ScanStats {
+            elapsed_ms: 0,
+            engine: ScanEngineKind::ParallelWin32,
+            cluster_size,
+            fs_name: format!("{} Drives", drives.len()),
+            drive_total_bytes,
+            drive_free_bytes,
+            error_count: 0,
+            root_path: root_path.clone(),
+            is_partial: true,
+        };
+
+        let root_node = FsNode {
+            id: 0,
+            parent: None,
+            name: "This PC (All Disks)".to_string(),
+            is_dir: true,
+            size: 0,
+            allocated: 0,
+            file_count: 0,
+            folder_count: 0,
+            modified: 0,
+            attributes: FILE_ATTR_DIRECTORY,
+            is_reparse: false,
+            is_cloud_offline: false,
+            is_compressed: false,
+            children: Vec::with_capacity(drives.len()),
+        };
+
+        let mut tree = Self {
+            nodes: Vec::with_capacity(1 + drives.len()),
+            root: 0,
+            root_path,
+            stats,
+            analytics: ScanAnalytics::default(),
+            is_virtual_root: true,
+            virtual_mount_paths: Vec::with_capacity(drives.len()),
+        };
+        tree.nodes.push(root_node);
+
+        for drive in drives {
+            let drive_id = tree.add_node(
+                0,
+                FsNode {
+                    id: 0,
+                    parent: Some(0),
+                    name: drive.display_name(),
+                    is_dir: true,
+                    size: 0,
+                    allocated: 0,
+                    file_count: 0,
+                    folder_count: 0,
+                    modified: 0,
+                    attributes: FILE_ATTR_DIRECTORY,
+                    is_reparse: false,
+                    is_cloud_offline: false,
+                    is_compressed: false,
+                    children: Vec::new(),
+                },
+            );
+            tree.virtual_mount_paths
+                .push((drive_id, drive.path.clone()));
+        }
+
+        tree.recompute_aggregates();
+        tree
+    }
+
+    /// Returns `true` when `id` is the synthetic virtual root node (e.g. `This PC (All Disks)`).
+    pub fn is_virtual_node(&self, id: NodeId) -> bool {
+        self.is_virtual_root && id == self.root
+    }
+
+    /// Returns the mounted filesystem base path if `id` is a virtual mount root (e.g. `C:\`).
+    pub fn virtual_mount_path(&self, id: NodeId) -> Option<&Path> {
+        self.virtual_mount_paths
+            .iter()
+            .find(|(mid, _)| *mid == id)
+            .map(|(_, p)| p.as_path())
     }
 
     pub fn add_node(&mut self, parent: NodeId, mut node: FsNode) -> NodeId {
@@ -365,6 +489,9 @@ impl ScanTree {
     }
 
     /// Reconstructs the full filesystem path for any node in the arena.
+    ///
+    /// For virtual root trees (`This PC`), returns `self.root_path` for `self.root`, and resolves
+    /// any mounted drive or descendant relative to its entry in `virtual_mount_paths`.
     pub fn full_path(&self, id: NodeId) -> PathBuf {
         if id == self.root {
             return self.root_path.clone();
@@ -372,8 +499,16 @@ impl ScanTree {
         let mut parts: Vec<&str> = Vec::new();
         let mut cur = id;
         let mut guard = 0usize;
+        let mut base_path: &Path = &self.root_path;
+
         while cur != self.root && guard < 1024 {
             guard += 1;
+            if self.is_virtual_root
+                && let Some(mount_path) = self.virtual_mount_path(cur)
+            {
+                base_path = mount_path;
+                break;
+            }
             let Some(node) = self.nodes.get(cur) else {
                 break;
             };
@@ -383,11 +518,90 @@ impl ScanTree {
                 None => break,
             }
         }
-        let mut out = self.root_path.clone();
+
+        let mut out = base_path.to_path_buf();
         for part in parts.into_iter().rev() {
             out.push(part);
         }
         out
+    }
+
+    /// Walks relative path components from `start` using case-insensitive child matching.
+    fn walk_rel_components(&self, start: NodeId, rel: &str) -> Option<NodeId> {
+        let mut cur = start;
+        for comp in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
+            let node = self.nodes.get(cur)?;
+            let next = node.children.iter().copied().find(|&cid| {
+                self.nodes
+                    .get(cid)
+                    .is_some_and(|child| child.name.eq_ignore_ascii_case(comp))
+            })?;
+            cur = next;
+        }
+        Some(cur)
+    }
+
+    /// Finds a node in the tree matching `target_path` (case-insensitive on Windows),
+    /// supporting both standard single-root trees and multi-drive virtual root trees.
+    pub fn find_by_path(&self, target_path: &Path) -> Option<NodeId> {
+        let root_str = self.root_path.to_string_lossy();
+        let target_str = target_path.to_string_lossy();
+        let root_norm = strip_path_for_match(&root_str);
+        let target_norm = strip_path_for_match(&target_str);
+
+        if target_norm.eq_ignore_ascii_case(root_norm) {
+            return Some(self.root);
+        }
+
+        if self.is_virtual_root {
+            // 1. Check exact mount root matches first.
+            let mut prefix_candidates: Vec<(usize, NodeId, &str)> = Vec::new();
+            for (mount_id, mount_path) in &self.virtual_mount_paths {
+                let mount_str = mount_path.to_string_lossy();
+                let mount_norm = strip_path_for_match(&mount_str);
+                if target_norm.eq_ignore_ascii_case(mount_norm) {
+                    return Some(*mount_id);
+                }
+                if target_norm.len() > mount_norm.len()
+                    && target_norm
+                        .get(..mount_norm.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(mount_norm))
+                {
+                    let rest = &target_norm[mount_norm.len()..];
+                    if mount_norm.is_empty() || rest.starts_with(['\\', '/']) {
+                        prefix_candidates.push((
+                            mount_norm.len(),
+                            *mount_id,
+                            rest.trim_start_matches(['\\', '/']),
+                        ));
+                    }
+                }
+            }
+            // Prefer longest matching mount prefix in case mount paths share a common ancestor.
+            prefix_candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, mount_id, rel) in prefix_candidates {
+                if let Some(found) = self.walk_rel_components(mount_id, rel) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+
+        let rel = if target_norm.len() > root_norm.len()
+            && target_norm
+                .get(..root_norm.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(root_norm))
+        {
+            let rest = &target_norm[root_norm.len()..];
+            if !root_norm.is_empty() && !rest.starts_with(['\\', '/']) {
+                return None;
+            }
+            rest.trim_start_matches(['\\', '/'])
+        } else {
+            return None;
+        };
+
+        self.walk_rel_components(self.root, rel)
     }
 
     /// Returns the chain of NodeIds from `self.root` down to `id` inclusive.
@@ -522,10 +736,7 @@ impl ScanTree {
                 let na = &self.nodes[a];
                 let nb = &self.nodes[b];
                 let ord = match col {
-                    SortColumn::Name => na
-                        .name
-                        .to_ascii_lowercase()
-                        .cmp(&nb.name.to_ascii_lowercase()),
+                    SortColumn::Name => cmp_ascii_case_insensitive(&na.name, &nb.name),
                     SortColumn::Size => na.size.cmp(&nb.size),
                     SortColumn::Allocated | SortColumn::Percent => na
                         .allocated
@@ -540,9 +751,7 @@ impl ScanTree {
                     SortDir::Desc => ord.reverse(),
                 };
                 if ord == Ordering::Equal {
-                    na.name
-                        .to_ascii_lowercase()
-                        .cmp(&nb.name.to_ascii_lowercase())
+                    cmp_ascii_case_insensitive(&na.name, &nb.name)
                 } else {
                     ord
                 }
@@ -786,6 +995,24 @@ pub fn round_up_to_cluster(size: u64, cluster_size: u64) -> u64 {
     }
 }
 
+/// Strips whitespace, `\\?\` verbatim prefixes, and trailing slashes for path matching.
+#[inline]
+fn strip_path_for_match(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix(r"\\?\")
+        .unwrap_or(trimmed)
+        .trim_end_matches(['\\', '/'])
+}
+
+/// Zero-allocation ASCII case-insensitive comparison for fast directory sorting.
+#[inline]
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 /// Converts a Windows FILETIME (100-ns intervals since 1601-01-01 UTC) to UNIX seconds.
 #[inline]
 pub fn filetime_to_unix_secs(ft: u64) -> i64 {
@@ -865,6 +1092,13 @@ mod tests {
             tree.full_path(f1),
             PathBuf::from(r"C:\Root\Alpha\video.mp4")
         );
+        assert_eq!(tree.find_by_path(Path::new(r"C:\Root")), Some(tree.root));
+        assert_eq!(
+            tree.find_by_path(Path::new(r"c:\root\alpha\VIDEO.MP4")),
+            Some(f1)
+        );
+        assert_eq!(tree.find_by_path(Path::new(r"C:\Other\video.mp4")), None);
+        assert!(!tree.stats.is_partial);
         assert_eq!(tree.ancestors(f2), vec![tree.root, dir_a, f2]);
         assert!((tree.percent_of_parent(dir_b, true) - 81.25).abs() < 0.1);
 
@@ -898,5 +1132,68 @@ mod tests {
         assert_eq!(round_up_to_cluster(4097, 4096), 8192);
         // 1970-01-01 00:00:01 UTC in Windows FILETIME
         assert_eq!(filetime_to_unix_secs(116_444_736_010_000_000), 1);
+    }
+
+    #[test]
+    fn virtual_root_paths_and_lookup() {
+        let drives = vec![
+            DriveInfo {
+                letter: 'C',
+                path: PathBuf::from(r"C:\"),
+                label: "OS".to_string(),
+                fs_name: "NTFS".to_string(),
+                total_bytes: 500_000,
+                free_bytes: 200_000,
+                cluster_size: 4096,
+            },
+            DriveInfo {
+                letter: 'D',
+                path: PathBuf::from(r"D:\"),
+                label: String::new(),
+                fs_name: "NTFS".to_string(),
+                total_bytes: 1_000_000,
+                free_bytes: 600_000,
+                cluster_size: 4096,
+            },
+        ];
+
+        let mut tree = ScanTree::new_virtual_root(&drives);
+        assert!(tree.is_virtual_root);
+        assert!(tree.is_virtual_node(tree.root));
+        assert_eq!(tree.root_node().name, "This PC (All Disks)");
+        assert_eq!(tree.full_path(tree.root), PathBuf::from("This PC"));
+        assert_eq!(tree.stats.drive_total_bytes, 1_500_000);
+        assert_eq!(tree.stats.drive_free_bytes, 800_000);
+        assert_eq!(tree.stats.fs_name, "2 Drives");
+        assert!(tree.stats.is_partial);
+
+        let c_id = tree.root_node().children[0];
+        let d_id = tree.root_node().children[1];
+        assert!(!tree.is_virtual_node(c_id));
+        assert_eq!(tree.nodes[c_id].name, r"C:\ (OS)");
+        assert_eq!(tree.nodes[d_id].name, r"D:\");
+        assert_eq!(tree.full_path(c_id), PathBuf::from(r"C:\"));
+        assert_eq!(tree.full_path(d_id), PathBuf::from(r"D:\"));
+
+        let users = tree.add_node(c_id, make_dir("Users", 100));
+        let doc = tree.add_node(users, make_file("report.pdf", 4096, 4096, 200));
+        let games = tree.add_node(d_id, make_dir("Games", 150));
+        let iso = tree.add_node(games, make_file("big.iso", 8192, 8192, 300));
+        tree.recompute_aggregates();
+
+        assert_eq!(tree.full_path(doc), PathBuf::from(r"C:\Users\report.pdf"));
+        assert_eq!(tree.full_path(iso), PathBuf::from(r"D:\Games\big.iso"));
+        assert_eq!(tree.find_by_path(Path::new("This PC")), Some(tree.root));
+        assert_eq!(tree.find_by_path(Path::new(r"C:\")), Some(c_id));
+        assert_eq!(tree.find_by_path(Path::new(r"d:\")), Some(d_id));
+        assert_eq!(
+            tree.find_by_path(Path::new(r"c:\users\REPORT.PDF")),
+            Some(doc)
+        );
+        assert_eq!(
+            tree.find_by_path(Path::new(r"\\?\D:\Games\big.iso")),
+            Some(iso)
+        );
+        assert_eq!(tree.find_by_path(Path::new(r"E:\missing.txt")), None);
     }
 }
