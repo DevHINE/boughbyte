@@ -1,3 +1,4 @@
+use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::theme::{Palette, draw_progress_bar};
 use boughbyte::model::{SizeUnit, format_bytes};
 use boughbyte::updater::{UpdateInfo, UpdateStatus};
@@ -24,6 +25,7 @@ impl UpdateBannerState {
         ui: &mut Ui,
         status: &UpdateStatus,
         palette: &Palette,
+        lang: AppLanguage,
     ) -> UpdateBannerAction {
         let mut action = UpdateBannerAction::None;
 
@@ -36,15 +38,18 @@ impl UpdateBannerState {
                 render_banner_frame(ui, palette, palette.success, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("BoughByte v{current_version} is up to date."))
-                                .color(palette.text_primary)
-                                .size(12.5),
+                            RichText::new(format!(
+                                "BoughByte v{current_version} {}",
+                                tr(lang, TextKey::UpToDateMsg)
+                            ))
+                            .color(palette.text_primary)
+                            .size(12.5),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Dismiss")
+                                        RichText::new(tr(lang, TextKey::Dismiss).as_ref())
                                             .size(11.5)
                                             .color(palette.text_secondary),
                                     )
@@ -74,7 +79,7 @@ impl UpdateBannerState {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Dismiss")
+                                        RichText::new(tr(lang, TextKey::Dismiss).as_ref())
                                             .size(11.5)
                                             .color(palette.text_secondary),
                                     )
@@ -84,7 +89,7 @@ impl UpdateBannerState {
                             {
                                 action = UpdateBannerAction::Dismiss;
                             }
-                            if ui.small_button("Retry").clicked() {
+                            if ui.small_button(tr(lang, TextKey::Retry).as_ref()).clicked() {
                                 action = UpdateBannerAction::RetryCheck;
                             }
                         });
@@ -101,8 +106,9 @@ impl UpdateBannerState {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "BoughByte v{} is available",
-                                info.latest_version
+                                "BoughByte v{} {}",
+                                info.latest_version,
+                                tr(lang, TextKey::UpdateAvailable)
                             ))
                             .strong()
                             .color(palette.text_primary)
@@ -120,14 +126,14 @@ impl UpdateBannerState {
 
                         if !info.release_notes.is_empty() {
                             let toggle_label = if self.show_notes {
-                                "Hide release notes"
+                                tr(lang, TextKey::HideReleaseNotes)
                             } else {
-                                "Release notes"
+                                tr(lang, TextKey::ReleaseNotes)
                             };
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(toggle_label)
+                                        RichText::new(toggle_label.as_ref())
                                             .size(11.5)
                                             .color(palette.accent),
                                     )
@@ -143,7 +149,7 @@ impl UpdateBannerState {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Dismiss")
+                                        RichText::new(tr(lang, TextKey::Dismiss).as_ref())
                                             .size(11.5)
                                             .color(palette.text_muted),
                                     )
@@ -156,7 +162,7 @@ impl UpdateBannerState {
                             }
 
                             let btn = egui::Button::new(
-                                RichText::new("Update & Restart")
+                                RichText::new(tr(lang, TextKey::UpdateAndRestart).as_ref())
                                     .strong()
                                     .size(12.0)
                                     .color(palette.accent_btn_fg),

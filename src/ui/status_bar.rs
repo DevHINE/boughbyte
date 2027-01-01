@@ -1,3 +1,4 @@
+use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::text::shape_for_display;
 use crate::ui::theme::{Palette, draw_badge, draw_progress_bar, toolbar_divider};
 use crate::ui::tree_view::SelectionSummary;
@@ -39,6 +40,27 @@ impl SessionDiff {
         self.delta_allocated < 0 || (self.delta_allocated == 0 && self.delta_files < 0)
     }
 
+    pub fn pill_label_lang(self, unit: SizeUnit, lang: AppLanguage) -> String {
+        if self.delta_allocated < 0 {
+            format!(
+                "{} {}",
+                tr(lang, TextKey::Freed),
+                format_bytes(self.delta_allocated.unsigned_abs(), unit)
+            )
+        } else if self.delta_allocated > 0 {
+            format!("+{}", format_bytes(self.delta_allocated as u64, unit))
+        } else if self.delta_files < 0 {
+            let n = self.delta_files.unsigned_abs();
+            format!("{} {}", tr(lang, TextKey::Freed), format_count(n))
+        } else if self.delta_files > 0 {
+            let n = self.delta_files as u64;
+            format!("+{}", format_count(n))
+        } else {
+            String::new()
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn pill_label(self, unit: SizeUnit) -> String {
         if self.delta_allocated < 0 {
             format!(
@@ -115,6 +137,29 @@ pub enum CacheStatus {
 }
 
 impl CacheStatus {
+    pub fn badge_label_lang(&self, lang: AppLanguage) -> Option<String> {
+        match self {
+            CacheStatus::None => None,
+            CacheStatus::CheckingChanges => Some(tr(lang, TextKey::CachedChecking).into_owned()),
+            CacheStatus::UpToDateUsn { elapsed_ms } => Some(format!(
+                "{} ({elapsed_ms} ms)",
+                tr(lang, TextKey::UpToDateUsn)
+            )),
+            CacheStatus::SyncedUsn {
+                changed_dirs,
+                elapsed_ms,
+            } => Some(format!(
+                "{} {} • USN ({elapsed_ms} ms)",
+                tr(lang, TextKey::Sync),
+                format_count(*changed_dirs as u64)
+            )),
+            CacheStatus::RefreshingInBackground => {
+                Some(tr(lang, TextKey::CachedResyncing).into_owned())
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn badge_label(&self) -> Option<String> {
         match self {
             CacheStatus::None => None,
@@ -152,6 +197,7 @@ impl CacheStatus {
 pub fn show_status_bar(
     ui: &mut Ui,
     palette: &Palette,
+    lang: AppLanguage,
     tree: Option<&ScanTree>,
     is_scanning: bool,
     progress: Option<&ProgressSnapshot>,
@@ -186,7 +232,7 @@ pub fn show_status_bar(
                 scan_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
                 scan_ui.spacing_mut().item_spacing.x = 6.0;
 
-                if let Some(label) = cache_status.badge_label() {
+                if let Some(label) = cache_status.badge_label_lang(lang) {
                     draw_badge(
                         &mut scan_ui,
                         &label,
@@ -197,7 +243,7 @@ pub fn show_status_bar(
                 }
                 if let Some(snap) = progress {
                     scan_ui.label(
-                        RichText::new("Syncing")
+                        RichText::new(tr(lang, TextKey::Syncing).as_ref())
                             .strong()
                             .size(11.5)
                             .color(palette.accent),
@@ -248,9 +294,13 @@ pub fn show_status_bar(
                 ready_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
                 ready_ui.add(
                     egui::Label::new(
-                        RichText::new("Ready — Select a drive or folder to start syncing.")
-                            .size(11.5)
-                            .color(palette.text_muted),
+                        RichText::new(format!(
+                            "{} — {}",
+                            tr(lang, TextKey::Ready),
+                            tr(lang, TextKey::SubtitleUser)
+                        ))
+                        .size(11.5)
+                        .color(palette.text_muted),
                     )
                     .truncate(),
                 );
@@ -361,8 +411,9 @@ pub fn show_status_bar(
                 && left_ui.available_width() >= 90.0
             {
                 let sel_label = format!(
-                    "{} selected • {}",
+                    "{} {} • {}",
                     format_count(sel.count as u64),
+                    tr(lang, TextKey::Selected),
                     format_bytes(sel.allocated, size_unit),
                 );
                 draw_badge(
@@ -390,7 +441,7 @@ pub fn show_status_bar(
                         palette.badge_amber_border,
                     )
                 };
-                let pill_text = diff.pill_label(size_unit);
+                let pill_text = diff.pill_label_lang(size_unit, lang);
                 let galley = left_ui.painter().layout_no_wrap(
                     pill_text,
                     FontId::proportional(11.0),
@@ -469,7 +520,7 @@ pub fn show_status_bar(
                 draw_badge(&mut left_ui, stats.engine.label(), badge_bg, badge_fg, badge_border);
             }
 
-            if let Some(label) = cache_status.badge_label()
+            if let Some(label) = cache_status.badge_label_lang(lang)
                 && left_ui.available_width() >= 110.0
             {
                 let (c_bg, c_fg, c_border) = if cache_status.is_verified() {
@@ -492,14 +543,18 @@ pub fn show_status_bar(
             if left_ui.available_width() >= 72.0 {
                 toolbar_divider(&mut left_ui, palette, 14.0);
                 if stats.error_count > 0 {
-                    let err_text = if is_elevated {
-                        format!("{} skipped", format_count(stats.error_count))
-                    } else if left_ui.available_width() < 185.0 {
-                        format!("{} denied", format_count(stats.error_count))
+                    let err_text = if is_elevated || left_ui.available_width() < 185.0 {
+                        format!(
+                            "{} {}",
+                            format_count(stats.error_count),
+                            tr(lang, TextKey::SkippedErrors)
+                        )
                     } else {
                         format!(
-                            "{} access denied (Run as Admin)",
-                            format_count(stats.error_count)
+                            "{} {} ({})",
+                            format_count(stats.error_count),
+                            tr(lang, TextKey::SkippedErrors),
+                            tr(lang, TextKey::RunAsAdmin)
                         )
                     };
                     let btn = left_ui.add(

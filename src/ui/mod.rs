@@ -1,6 +1,7 @@
 pub mod ai_advisor;
 pub mod charts;
 pub mod feedback;
+pub mod i18n;
 pub mod status_bar;
 pub mod text;
 pub mod theme;
@@ -14,6 +15,7 @@ use crate::ui::charts::{
     ChartsAction, show_extensions_tab, show_file_ages_tab, show_top_files_tab,
 };
 use crate::ui::feedback::{FeedbackAction, FeedbackContext, FeedbackModalState};
+use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::status_bar::{CacheStatus, SessionDiff, StatusBarAction, show_status_bar};
 use crate::ui::text::{install_unicode_fallback_fonts, shape_for_display};
 use crate::ui::theme::{
@@ -99,6 +101,7 @@ fn default_ui_zoom() -> f32 {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    pub language: AppLanguage,
     pub unit: SizeUnit,
     pub display_mode: DisplayMode,
     pub auto_check_updates: bool,
@@ -126,6 +129,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            language: AppLanguage::En,
             unit: SizeUnit::Auto,
             display_mode: DisplayMode::Allocated,
             auto_check_updates: true,
@@ -1523,7 +1527,7 @@ impl BoughByteApp {
         let report = ai::analyzer::run_local_audit(
             tree,
             self.settings.ai.unused_days_threshold,
-            self.settings.ai.language,
+            self.settings.language.is_rtl(),
         );
         self.ai_advisor.report = Some(report);
         self.ai_advisor.report_tree_gen = self.tree_gen;
@@ -1538,12 +1542,10 @@ impl BoughByteApp {
         let Some(ref tree) = self.tree else {
             return;
         };
+        let is_rtl = self.settings.language.is_rtl();
+        let lang_instruction = self.settings.language.ai_prompt_instruction().to_string();
         let local_report = self.ai_advisor.report.clone().unwrap_or_else(|| {
-            ai::analyzer::run_local_audit(
-                tree,
-                self.settings.ai.unused_days_threshold,
-                self.settings.ai.language,
-            )
+            ai::analyzer::run_local_audit(tree, self.settings.ai.unused_days_threshold, is_rtl)
         });
         let settings = self.settings.ai.clone();
         let privacy = PathPrivacyMap::new(settings.anonymize_username);
@@ -1558,15 +1560,20 @@ impl BoughByteApp {
 
         self.ai_advisor.last_error = None;
         self.ai_advisor.busy_label = Some(format!(
-            "Analyzing disk with {} ({})...",
-            settings.provider.short_label(),
-            settings.active_model()
+            "Analyzing with {}...",
+            settings.active_model_friendly_name()
         ));
 
         let (tx, rx) = mpsc::channel();
         self.ai_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = ai::client::run_ai_deep_audit(&settings, &dossier, &tree_clone, &privacy);
+            let result = ai::client::run_ai_deep_audit(
+                &settings,
+                &dossier,
+                &tree_clone,
+                &privacy,
+                &lang_instruction,
+            );
             let _ = tx.send(AiEvent::DeepAuditDone { tree_gen, result });
         });
     }
@@ -1579,9 +1586,14 @@ impl BoughByteApp {
             return;
         };
         let settings = self.settings.ai.clone();
-        let Some(item_ctx) =
-            ai::analyzer::build_item_inspect_context(tree, node_id, settings.language)
-        else {
+        let is_rtl = self.settings.language.is_rtl();
+        let lang_instruction = self.settings.language.ai_prompt_instruction().to_string();
+        let Some(item_ctx) = ai::analyzer::build_item_inspect_context(
+            tree,
+            node_id,
+            settings.unused_days_threshold,
+            is_rtl,
+        ) else {
             return;
         };
         let privacy = PathPrivacyMap::new(settings.anonymize_username);
@@ -1597,7 +1609,8 @@ impl BoughByteApp {
         let (tx, rx) = mpsc::channel();
         self.ai_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = ai::client::run_ai_inspect_item(&settings, &item_ctx, &privacy);
+            let result =
+                ai::client::run_ai_inspect_item(&settings, &item_ctx, &privacy, &lang_instruction);
             let _ = tx.send(AiEvent::InspectDone { node_id, result });
         });
     }
@@ -1610,12 +1623,10 @@ impl BoughByteApp {
         let Some(ref tree) = self.tree else {
             return;
         };
+        let is_rtl = self.settings.language.is_rtl();
+        let lang_instruction = self.settings.language.ai_prompt_instruction().to_string();
         let local_report = self.ai_advisor.report.clone().unwrap_or_else(|| {
-            ai::analyzer::run_local_audit(
-                tree,
-                self.settings.ai.unused_days_threshold,
-                self.settings.ai.language,
-            )
+            ai::analyzer::run_local_audit(tree, self.settings.ai.unused_days_threshold, is_rtl)
         });
         let settings = self.settings.ai.clone();
         let privacy = PathPrivacyMap::new(settings.anonymize_username);
@@ -1641,8 +1652,14 @@ impl BoughByteApp {
         let (tx, rx) = mpsc::channel();
         self.ai_rx = Some(rx);
         std::thread::spawn(move || {
-            let result =
-                ai::client::run_ai_chat(&settings, &dossier, &history, &question, &privacy);
+            let result = ai::client::run_ai_chat(
+                &settings,
+                &dossier,
+                &history,
+                &question,
+                &privacy,
+                &lang_instruction,
+            );
             let _ = tx.send(AiEvent::ChatDone { result });
         });
     }
@@ -2500,14 +2517,7 @@ impl BoughByteApp {
                 self.tree_view.selected = Some(reply.node_id);
                 self.tree_view.selected_nodes.clear();
                 self.tree_view.selected_nodes.insert(reply.node_id);
-                if self.settings.ai.is_configured_for_cloud() {
-                    self.start_ai_inspect_item(reply.node_id);
-                } else {
-                    self.show_toast(
-                        "Inspecting locally — add a free AI key in Models tab for deep identification.",
-                        false,
-                    );
-                }
+                self.start_ai_inspect_item(reply.node_id);
             }
             Ok(NativeMenuResult::Custom(BoughByteMenuAction::CopyFullPath)) => {
                 let s = reply.path.to_string_lossy().to_string();
@@ -2725,9 +2735,11 @@ impl BoughByteApp {
         let mut scan_drive: Option<PathBuf> = None;
         let mut do_all_disks = false;
         let mut do_browse = false;
+        let mut next_lang: Option<AppLanguage> = None;
+        let lang = self.settings.language;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(34.0);
+            ui.add_space(28.0);
             ui.vertical_centered(|ui| {
                 // Crisp 56x56 brand hero icon
                 if let Some(tex) = logo_tex {
@@ -2743,19 +2755,19 @@ impl BoughByteApp {
                 }
 
                 ui.label(
-                    RichText::new("BoughByte Disk Space Analyzer")
+                    RichText::new(tr(lang, TextKey::AppTitle).as_ref())
                         .strong()
                         .size(22.0)
                         .color(palette.text_primary),
                 );
                 ui.add_space(5.0);
                 let subtitle = if self.is_elevated {
-                    "Administrator mode active — Direct NTFS MFT engine ready"
+                    tr(lang, TextKey::SubtitleAdmin)
                 } else {
-                    "Select a drive, sync all disks simultaneously, or browse any folder"
+                    tr(lang, TextKey::SubtitleUser)
                 };
                 ui.label(
-                    RichText::new(subtitle)
+                    RichText::new(subtitle.as_ref())
                         .size(13.0)
                         .color(palette.text_secondary),
                 );
@@ -2767,7 +2779,7 @@ impl BoughByteApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
                         for drive in &self.drives {
-                            if drive_card(ui, drive, palette) {
+                            if drive_card(ui, drive, lang, palette) {
                                 scan_drive = Some(drive.path.clone());
                             }
                         }
@@ -2778,9 +2790,9 @@ impl BoughByteApp {
 
                 // Primary Actions Row: Scan All Disks (This PC) + Browse Folder...
                 let row_w = if !self.drives.is_empty() {
-                    388.0
+                    404.0
                 } else {
-                    172.0
+                    180.0
                 };
                 ui.allocate_ui(Vec2::new(row_w, 36.0), |ui| {
                     ui.horizontal_centered(|ui| {
@@ -2788,7 +2800,7 @@ impl BoughByteApp {
 
                         if !self.drives.is_empty() {
                             let all_btn = egui::Button::new(
-                                RichText::new("Sync All Disks (This PC)")
+                                RichText::new(tr(lang, TextKey::SyncAllDisksBtn).as_ref())
                                     .strong()
                                     .size(13.0)
                                     .color(palette.accent_btn_fg),
@@ -2796,20 +2808,14 @@ impl BoughByteApp {
                             .fill(palette.accent_btn_bg)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(204.0, 36.0));
-                            if ui
-                                .add(all_btn)
-                                .on_hover_text(
-                                    "Sync every local drive simultaneously into a unified live view",
-                                )
-                                .clicked()
-                            {
+                            .min_size(Vec2::new(208.0, 36.0));
+                            if ui.add(all_btn).clicked() {
                                 do_all_disks = true;
                             }
                         }
 
                         let browse_btn = egui::Button::new(
-                            RichText::new("Browse Folder...")
+                            RichText::new(tr(lang, TextKey::BrowseFolderBtn).as_ref())
                                 .strong()
                                 .size(13.0)
                                 .color(if self.drives.is_empty() {
@@ -2829,15 +2835,58 @@ impl BoughByteApp {
                             Stroke::new(1.0_f32, palette.border_strong)
                         })
                         .corner_radius(CornerRadius::same(7))
-                        .min_size(Vec2::new(168.0, 36.0));
+                        .min_size(Vec2::new(172.0, 36.0));
                         if ui.add(browse_btn).clicked() {
                             do_browse = true;
+                        }
+                    });
+                });
+
+                ui.add_space(26.0);
+
+                // Clean Quick Language Switcher Pill Strip (10 Languages, Default English)
+                let lang_strip_w = ui.available_width().min(660.0);
+                ui.allocate_ui(Vec2::new(lang_strip_w, 0.0), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        for l in AppLanguage::ALL {
+                            let active = l == lang;
+                            let lbl = shape_for_display(l.native_name());
+                            let btn = egui::Button::new(
+                                RichText::new(lbl.as_ref()).size(11.2).color(if active {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                }),
+                            )
+                            .fill(if active {
+                                palette.accent_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active {
+                                    palette.accent.gamma_multiply(0.55)
+                                } else {
+                                    palette.border_subtle
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .min_size(Vec2::new(0.0, 22.0));
+                            if ui.add(btn).clicked() && !active {
+                                next_lang = Some(l);
+                            }
                         }
                     });
                 });
             });
         });
 
+        if let Some(l) = next_lang {
+            self.settings.language = l;
+            self.save_settings_now();
+        }
         if do_all_disks {
             self.start_scan_all_disks();
         } else if let Some(p) = scan_drive {
@@ -2922,15 +2971,21 @@ impl BoughByteApp {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(
-                                    RichText::new("Run as Administrator (Recommended)")
-                                        .strong()
-                                        .size(15.5)
-                                        .color(palette.text_primary),
+                                    RichText::new(
+                                        tr(self.settings.language, TextKey::AdminModalTitle)
+                                            .as_ref(),
+                                    )
+                                    .strong()
+                                    .size(15.5)
+                                    .color(palette.text_primary),
                                 );
                                 ui.label(
-                                    RichText::new("Direct NTFS MFT Engine")
-                                        .size(11.5)
-                                        .color(palette.accent),
+                                    RichText::new(
+                                        tr(self.settings.language, TextKey::AdminModalSubtitle)
+                                            .as_ref(),
+                                    )
+                                    .size(11.5)
+                                    .color(palette.accent),
                                 );
                             });
                         });
@@ -2939,7 +2994,7 @@ impl BoughByteApp {
 
                         ui.label(
                             RichText::new(
-                                "Enables direct NTFS MFT scanning for maximum speed and full access to protected folders.",
+                                tr(self.settings.language, TextKey::AdminModalBody).as_ref(),
                             )
                             .size(13.0)
                             .color(palette.text_secondary),
@@ -2957,17 +3012,12 @@ impl BoughByteApp {
                                 ui.set_width(ui.available_width());
                                 ui.checkbox(
                                     &mut self.admin_modal_remember,
-                                    RichText::new("Remember my choice")
-                                        .size(12.5)
-                                        .color(palette.text_primary),
-                                );
-                                ui.add_space(2.0);
-                                ui.label(
                                     RichText::new(
-                                        "Automatically start as Administrator next time, or don't ask again if you continue without Admin.",
+                                        tr(self.settings.language, TextKey::RememberChoice)
+                                            .as_ref(),
                                     )
-                                    .size(11.0)
-                                    .color(palette.text_muted),
+                                    .size(12.5)
+                                    .color(palette.text_primary),
                                 );
                             });
 
@@ -2978,10 +3028,12 @@ impl BoughByteApp {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
                             let primary_btn = egui::Button::new(
-                                RichText::new("Restart as Administrator")
-                                    .strong()
-                                    .size(12.5)
-                                    .color(palette.accent_btn_fg),
+                                RichText::new(
+                                    tr(self.settings.language, TextKey::RestartAsAdmin).as_ref(),
+                                )
+                                .strong()
+                                .size(12.5)
+                                .color(palette.accent_btn_fg),
                             )
                             .fill(palette.accent_btn_bg)
                             .stroke(Stroke::NONE)
@@ -2992,9 +3044,12 @@ impl BoughByteApp {
                             }
 
                             let secondary_btn = egui::Button::new(
-                                RichText::new("Continue without Admin")
-                                    .size(12.5)
-                                    .color(palette.text_secondary),
+                                RichText::new(
+                                    tr(self.settings.language, TextKey::ContinueWithoutAdmin)
+                                        .as_ref(),
+                                )
+                                .size(12.5)
+                                .color(palette.text_secondary),
                             )
                             .fill(palette.bg_panel)
                             .stroke(Stroke::new(1.0_f32, palette.border_subtle))
@@ -3085,9 +3140,12 @@ impl BoughByteApp {
                         ui.set_width(400.0);
 
                         let title = if count == 1 {
-                            "Move 1 item to Recycle Bin?".to_string()
+                            tr(self.settings.language, TextKey::DeleteConfirmSingle).into_owned()
                         } else {
-                            format!("Move {count} items to Recycle Bin?")
+                            format!(
+                                "{} ({count})",
+                                tr(self.settings.language, TextKey::DeleteConfirmMulti)
+                            )
                         };
                         ui.label(
                             RichText::new(title)
@@ -3157,10 +3215,12 @@ impl BoughByteApp {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
                             let del_btn = egui::Button::new(
-                                RichText::new("Move to Recycle Bin")
-                                    .strong()
-                                    .size(12.5)
-                                    .color(Color32::WHITE),
+                                RichText::new(
+                                    tr(self.settings.language, TextKey::MoveToRecycleBin).as_ref(),
+                                )
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::WHITE),
                             )
                             .fill(palette.danger)
                             .stroke(Stroke::NONE)
@@ -3173,9 +3233,11 @@ impl BoughByteApp {
                             }
 
                             let cancel_btn = egui::Button::new(
-                                RichText::new("Cancel")
-                                    .size(12.5)
-                                    .color(palette.text_secondary),
+                                RichText::new(
+                                    tr(self.settings.language, TextKey::Cancel).as_ref(),
+                                )
+                                .size(12.5)
+                                .color(palette.text_secondary),
                             )
                             .fill(palette.bg_panel)
                             .stroke(Stroke::new(1.0_f32, palette.border_subtle))
@@ -3438,10 +3500,16 @@ impl eframe::App for BoughByteApp {
                     has_tree: self.tree.is_some(),
                     focus_filter,
                     theme_mode: self.settings.theme,
+                    lang: self.settings.language,
                     update_status: &self.update_status,
                 };
                 toolbar_action = show_toolbar(ui, &palette, &tb_state, &mut self.filter_text);
-                banner_action = self.update_banner.show(ui, &self.update_status, &palette);
+                banner_action = self.update_banner.show(
+                    ui,
+                    &self.update_status,
+                    &palette,
+                    self.settings.language,
+                );
             });
 
         // Handle Toolbar & View Menu actions
@@ -3521,6 +3589,16 @@ impl eframe::App for BoughByteApp {
                     self.save_settings_now();
                     self.theme_applied = None;
                     self.treemap.invalidate();
+                }
+            }
+            ToolbarAction::SetLanguage(lang) => {
+                if self.settings.language != lang {
+                    self.settings.language = lang;
+                    self.save_settings_now();
+                    if self.tree.is_some() && self.active_scan.is_none() {
+                        self.run_local_audit_now();
+                    }
+                    self.show_toast(format!("Language: {}", lang.native_name()), false);
                 }
             }
             ToolbarAction::SetExplorerContextMenu(enabled) => {
@@ -3610,6 +3688,7 @@ impl eframe::App for BoughByteApp {
                 status_action = show_status_bar(
                     ui,
                     &palette,
+                    self.settings.language,
                     self.tree.as_ref(),
                     is_scanning,
                     progress_snap.as_ref(),
@@ -3700,6 +3779,7 @@ impl eframe::App for BoughByteApp {
                             tree,
                             baseline_nodes,
                             &palette,
+                            self.settings.language,
                             self.settings.display_mode,
                             self.settings.unit,
                             self.settings.visible_columns,
@@ -3808,6 +3888,7 @@ impl eframe::App for BoughByteApp {
                         tree,
                         baseline_nodes,
                         &palette,
+                        self.settings.language,
                         self.settings.display_mode,
                         self.settings.unit,
                         self.settings.visible_columns,
@@ -3864,16 +3945,23 @@ impl eframe::App for BoughByteApp {
 
                         for (idx, tab) in RightTab::ALL.iter().copied().enumerate() {
                             let active = tab == self.right_tab;
+                            let lang = self.settings.language;
                             let label = if compact_tabs {
                                 match tab {
-                                    RightTab::Treemap => "Treemap",
-                                    RightTab::Extensions => "Extensions",
-                                    RightTab::TopFiles => "Top 100",
-                                    RightTab::FileAges => "Ages",
-                                    RightTab::AiAdvisor => "AI",
+                                    RightTab::Treemap => tr(lang, TextKey::TabTreemap),
+                                    RightTab::Extensions => tr(lang, TextKey::TabExtensions),
+                                    RightTab::TopFiles => tr(lang, TextKey::TabTopShort),
+                                    RightTab::FileAges => tr(lang, TextKey::TabAgesShort),
+                                    RightTab::AiAdvisor => tr(lang, TextKey::AiShort),
                                 }
                             } else {
-                                tab.label()
+                                match tab {
+                                    RightTab::Treemap => tr(lang, TextKey::TabTreemap),
+                                    RightTab::Extensions => tr(lang, TextKey::TabExtensions),
+                                    RightTab::TopFiles => tr(lang, TextKey::TabTopFiles),
+                                    RightTab::FileAges => tr(lang, TextKey::TabFileAges),
+                                    RightTab::AiAdvisor => tr(lang, TextKey::TabAiAdvisor),
+                                }
                             };
                             let (t_rect, t_resp) = tabs_ui.allocate_exact_size(
                                 Vec2::new(tab_widths[idx], 28.0),
@@ -3900,11 +3988,11 @@ impl eframe::App for BoughByteApp {
                                     palette.bg_row_hover,
                                 );
                             }
-                            tabs_ui.painter().text(
+                            tabs_ui.painter().with_clip_rect(t_rect).text(
                                 t_rect.center(),
                                 egui::Align2::CENTER_CENTER,
-                                label,
-                                egui::FontId::proportional(if compact_tabs { 11.4 } else { 12.0 }),
+                                label.as_ref(),
+                                egui::FontId::proportional(if compact_tabs { 11.2 } else { 11.8 }),
                                 if active {
                                     palette.accent
                                 } else {
@@ -3978,6 +4066,7 @@ impl eframe::App for BoughByteApp {
                                 &tree.analytics,
                                 charts_partial,
                                 &palette,
+                                self.settings.language,
                                 self.settings.display_mode,
                                 self.settings.unit,
                             );
@@ -3988,6 +4077,7 @@ impl eframe::App for BoughByteApp {
                                 &tree.analytics,
                                 charts_partial,
                                 &palette,
+                                self.settings.language,
                                 self.settings.unit,
                             );
                         }
@@ -3997,6 +4087,7 @@ impl eframe::App for BoughByteApp {
                                 &tree.analytics,
                                 charts_partial,
                                 &palette,
+                                self.settings.language,
                                 self.settings.display_mode,
                                 self.settings.unit,
                             );
@@ -4006,12 +4097,14 @@ impl eframe::App for BoughByteApp {
                                 ai::analyzer::build_item_inspect_context(
                                     tree,
                                     nid,
-                                    self.settings.ai.language,
+                                    self.settings.ai.unused_days_threshold,
+                                    self.settings.language.is_rtl(),
                                 )
                             });
                             ai_advisor_action = self.ai_advisor.show(
                                 &mut right_ui,
                                 &palette,
+                                self.settings.language,
                                 &mut self.settings.ai,
                                 self.settings.unit,
                                 selected_ctx.as_ref(),
@@ -4177,7 +4270,9 @@ impl eframe::App for BoughByteApp {
         self.render_admin_startup_modal(ctx, &palette);
         self.render_delete_confirmation_modal(ctx, &palette);
         let feedback_ctx = self.build_feedback_context();
-        let feedback_action = self.feedback_modal.show(ctx, &palette, feedback_ctx);
+        let feedback_action =
+            self.feedback_modal
+                .show(ctx, &palette, self.settings.language, feedback_ctx);
         match feedback_action {
             FeedbackAction::None => {}
             FeedbackAction::SubmittedGithub(url) => {
@@ -4239,6 +4334,15 @@ fn merge_ai_findings_into_report(existing: &mut Vec<AuditFinding>, ai_findings: 
                 updated.node_id = updated.node_id.or(existing[pos].node_id);
                 updated.days_unused = updated.days_unused.or(existing[pos].days_unused);
             }
+            if updated.related_paths.is_empty() {
+                updated.related_paths = existing[pos].related_paths.clone();
+            }
+            if updated.impact.is_empty() {
+                updated.impact = existing[pos].impact.clone();
+            }
+            if updated.app_status.is_none() {
+                updated.app_status = existing[pos].app_status.clone();
+            }
             if updated.safety != SafetyLevel::Safe {
                 updated.selected_for_clean = false;
             }
@@ -4255,7 +4359,7 @@ fn merge_ai_findings_into_report(existing: &mut Vec<AuditFinding>, ai_findings: 
     });
 }
 
-fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
+fn drive_card(ui: &mut Ui, drive: &DriveInfo, lang: AppLanguage, palette: &Palette) -> bool {
     let size = Vec2::new(248.0, 102.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if resp.hovered() {
@@ -4326,8 +4430,9 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
         Pos2::new(rect.left() + 14.0, rect.top() + 66.0),
         egui::Align2::LEFT_CENTER,
         format!(
-            "{} free of {}",
+            "{} {} {}",
             format_bytes(drive.free_bytes, SizeUnit::Auto),
+            tr(lang, TextKey::FreeOf),
             format_bytes(drive.total_bytes, SizeUnit::Auto),
         ),
         egui::FontId::proportional(11.5),
@@ -4344,7 +4449,7 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
     ui.painter().text(
         Pos2::new(rect.left() + 14.0, rect.bottom() - 15.0),
         egui::Align2::LEFT_CENTER,
-        "Click to sync",
+        tr(lang, TextKey::ClickToSync).as_ref(),
         egui::FontId::proportional(11.0),
         if resp.hovered() {
             palette.accent
@@ -4353,7 +4458,8 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {
         },
     );
 
-    resp.on_hover_text("Click to sync").clicked()
+    resp.on_hover_text(tr(lang, TextKey::ClickToSync).as_ref())
+        .clicked()
 }
 
 #[cfg(test)]

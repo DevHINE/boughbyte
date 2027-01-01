@@ -1,3 +1,4 @@
+use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
     Palette, compact_tabular_font, draw_chevron, draw_file_icon, draw_files_group_icon,
@@ -1010,6 +1011,7 @@ impl TreeViewState {
         tree: &ScanTree,
         baseline_nodes: Option<&HashMap<String, u64>>,
         palette: &Palette,
+        lang: AppLanguage,
         display_mode: DisplayMode,
         size_unit: SizeUnit,
         visible_cols: VisibleColumns,
@@ -1047,7 +1049,7 @@ impl TreeViewState {
         let mut cols = ColumnLayout::compute(total_w, visible_cols, *column_widths);
 
         // Sticky Column Header with interactive draggable column resizers
-        let hdr_outcome = self.render_header(ui, &cols, column_widths, palette, display_mode);
+        let hdr_outcome = self.render_header(ui, &cols, column_widths, palette, lang, display_mode);
         if hdr_outcome.reset {
             cols = ColumnLayout::compute(total_w, visible_cols, *column_widths);
             action = TreeAction::ColumnWidthsReset;
@@ -1374,6 +1376,7 @@ impl TreeViewState {
         cols: &ColumnLayout,
         column_widths: &mut ColumnWidths,
         palette: &Palette,
+        lang: AppLanguage,
         display_mode: DisplayMode,
     ) -> HeaderOutcome {
         let mut outcome = HeaderOutcome::default();
@@ -1395,41 +1398,68 @@ impl TreeViewState {
                     Stroke::new(1.0_f32, palette.border_subtle),
                 );
 
+                let lbl_name = tr(lang, TextKey::ColName);
+                let lbl_size = tr(lang, TextKey::ColSize);
+                let lbl_alloc = tr(lang, TextKey::ColAllocated);
+                let lbl_pct = tr(lang, TextKey::ColPercent);
+                let lbl_chg = tr(lang, TextKey::ColChange);
+                let lbl_files = tr(lang, TextKey::ColFiles);
+                let lbl_folders = tr(lang, TextKey::ColFolders);
+                let lbl_mod = tr(lang, TextKey::ColModified);
+
                 let all_defs: [(TreeColumn, &str, f32, f32, bool); 8] = [
-                    (TreeColumn::Name, "Name", cols.x_name, cols.w_name, false),
-                    (TreeColumn::Size, "Size", cols.x_size, cols.w_size, true),
+                    (
+                        TreeColumn::Name,
+                        lbl_name.as_ref(),
+                        cols.x_name,
+                        cols.w_name,
+                        false,
+                    ),
+                    (
+                        TreeColumn::Size,
+                        lbl_size.as_ref(),
+                        cols.x_size,
+                        cols.w_size,
+                        true,
+                    ),
                     (
                         TreeColumn::Allocated,
-                        "Allocated",
+                        lbl_alloc.as_ref(),
                         cols.x_alloc,
                         cols.w_alloc,
                         true,
                     ),
                     (
                         TreeColumn::Percent,
-                        "% Parent",
+                        lbl_pct.as_ref(),
                         cols.x_pct,
                         cols.w_pct,
                         true,
                     ),
                     (
                         TreeColumn::Change,
-                        "Change Δ",
+                        lbl_chg.as_ref(),
                         cols.x_change,
                         cols.w_change,
                         true,
                     ),
-                    (TreeColumn::Files, "Files", cols.x_files, cols.w_files, true),
+                    (
+                        TreeColumn::Files,
+                        lbl_files.as_ref(),
+                        cols.x_files,
+                        cols.w_files,
+                        true,
+                    ),
                     (
                         TreeColumn::Folders,
-                        "Folders",
+                        lbl_folders.as_ref(),
                         cols.x_folders,
                         cols.w_folders,
                         true,
                     ),
                     (
                         TreeColumn::Modified,
-                        "Last Modified",
+                        lbl_mod.as_ref(),
                         cols.x_mod,
                         cols.w_mod,
                         true,

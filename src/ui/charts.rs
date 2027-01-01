@@ -1,3 +1,4 @@
+use crate::ui::i18n::{AppLanguage, TextKey, age_bucket_label, tr};
 use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
     Palette, compact_tabular_font, draw_file_icon, draw_progress_bar, file_category_for_ext,
@@ -25,16 +26,17 @@ pub fn show_extensions_tab(
     analytics: &ScanAnalytics,
     is_partial: bool,
     palette: &Palette,
+    lang: AppLanguage,
     display_mode: DisplayMode,
     size_unit: SizeUnit,
 ) {
     if analytics.extensions.is_empty() {
         let msg = if is_partial {
-            "Calculating breakdown as scan finishes..."
+            tr(lang, TextKey::CalculatingBreakdown)
         } else {
-            "No file extension data available"
+            tr(lang, TextKey::NoExtData)
         };
-        empty_chart_placeholder(ui, palette, msg);
+        empty_chart_placeholder(ui, palette, msg.as_ref());
         return;
     }
 
@@ -56,7 +58,7 @@ pub fn show_extensions_tab(
                 .show(ui, |ui| {
                     // Top 10 Horizontal Bar Chart
                     ui.label(
-                        RichText::new("Top File Types by Space")
+                        RichText::new(tr(lang, TextKey::TopFileTypes).as_ref())
                             .strong()
                             .size(13.0)
                             .color(palette.text_primary),
@@ -154,7 +156,8 @@ pub fn show_extensions_tab(
                     // Full Ranked Table
                     ui.label(
                         RichText::new(format!(
-                            "All Extensions ({})",
+                            "{} ({})",
+                            tr(lang, TextKey::AllExtensions),
                             format_count(analytics.extensions.len() as u64)
                         ))
                         .strong()
@@ -178,7 +181,7 @@ pub fn show_extensions_tab(
                     ui.painter().text(
                         Pos2::new(hdr_rect.left() + 8.0, hdr_rect.center().y),
                         Align2::LEFT_CENTER,
-                        "Extension",
+                        tr(lang, TextKey::Extension).as_ref(),
                         hdr_font.clone(),
                         palette.text_secondary,
                     );
@@ -186,16 +189,16 @@ pub fn show_extensions_tab(
                     let x_alloc = hdr_rect.left() + w_ext + w_size + w_alloc - 6.0;
                     let x_files = hdr_rect.left() + w_ext + w_size + w_alloc + w_files - 6.0;
                     let x_pct = hdr_rect.right() - 6.0;
-                    for (x, lbl) in [
-                        (x_size, "Size"),
-                        (x_alloc, "Allocated"),
-                        (x_files, "Files"),
-                        (x_pct, "Share"),
+                    for (x, key) in [
+                        (x_size, TextKey::ColSize),
+                        (x_alloc, TextKey::ColAllocated),
+                        (x_files, TextKey::ColFiles),
+                        (x_pct, TextKey::Share),
                     ] {
                         ui.painter().text(
                             Pos2::new(x, hdr_rect.center().y),
                             Align2::RIGHT_CENTER,
-                            lbl,
+                            tr(lang, key).as_ref(),
                             hdr_font.clone(),
                             palette.text_secondary,
                         );
@@ -274,17 +277,18 @@ pub fn show_top_files_tab(
     analytics: &ScanAnalytics,
     is_partial: bool,
     palette: &Palette,
+    lang: AppLanguage,
     size_unit: SizeUnit,
 ) -> ChartsAction {
     let mut action = ChartsAction::None;
 
     if analytics.top_files.is_empty() {
         let msg = if is_partial {
-            "Calculating breakdown as scan finishes..."
+            tr(lang, TextKey::CalculatingBreakdown)
         } else {
-            "No files found in this scan"
+            tr(lang, TextKey::NoFilesFound)
         };
-        empty_chart_placeholder(ui, palette, msg);
+        empty_chart_placeholder(ui, palette, msg.as_ref());
         return action;
     }
 
@@ -317,7 +321,7 @@ pub fn show_top_files_tab(
     ui.painter().text(
         Pos2::new(hdr_rect.left() + w_rank + 4.0, hdr_rect.center().y),
         Align2::LEFT_CENTER,
-        "File",
+        tr(lang, TextKey::File).as_ref(),
         hdr_font.clone(),
         palette.text_secondary,
     );
@@ -327,14 +331,14 @@ pub fn show_top_files_tab(
     ui.painter().text(
         Pos2::new(x_size, hdr_rect.center().y),
         Align2::RIGHT_CENTER,
-        "Size",
+        tr(lang, TextKey::ColSize).as_ref(),
         hdr_font.clone(),
         palette.text_secondary,
     );
     ui.painter().text(
         Pos2::new(x_alloc, hdr_rect.center().y),
         Align2::RIGHT_CENTER,
-        "Allocated",
+        tr(lang, TextKey::ColAllocated).as_ref(),
         hdr_font.clone(),
         palette.accent,
     );
@@ -342,7 +346,7 @@ pub fn show_top_files_tab(
         ui.painter().text(
             Pos2::new(x_mod, hdr_rect.center().y),
             Align2::RIGHT_CENTER,
-            "Last Modified",
+            tr(lang, TextKey::ColModified).as_ref(),
             hdr_font,
             palette.text_secondary,
         );
@@ -475,6 +479,7 @@ pub fn show_file_ages_tab(
     analytics: &ScanAnalytics,
     is_partial: bool,
     palette: &Palette,
+    lang: AppLanguage,
     display_mode: DisplayMode,
     size_unit: SizeUnit,
 ) {
@@ -482,11 +487,11 @@ pub fn show_file_ages_tab(
     let total_files: u64 = analytics.age_buckets.iter().map(|b| b.file_count).sum();
     if total_files == 0 {
         let msg = if is_partial {
-            "Calculating breakdown as scan finishes..."
+            tr(lang, TextKey::CalculatingBreakdown)
         } else {
-            "No file age data available"
+            tr(lang, TextKey::NoAgeData)
         };
-        empty_chart_placeholder(ui, palette, msg);
+        empty_chart_placeholder(ui, palette, msg.as_ref());
         return;
     }
 
@@ -517,7 +522,7 @@ pub fn show_file_ages_tab(
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("Space Usage by File Age (Last Modified)")
+                        RichText::new(tr(lang, TextKey::SpaceByAge).as_ref())
                             .strong()
                             .size(13.0)
                             .color(palette.text_primary),
@@ -544,10 +549,11 @@ pub fn show_file_ages_tab(
                             );
                         }
 
+                        let bucket_lbl = age_bucket_label(lang, idx);
                         ui.painter().text(
                             Pos2::new(row_rect.left() + 6.0, row_rect.center().y),
                             Align2::LEFT_CENTER,
-                            &bucket.label,
+                            bucket_lbl.as_ref(),
                             FontId::proportional(12.0),
                             palette.text_primary,
                         );
@@ -598,7 +604,7 @@ pub fn show_file_ages_tab(
 
                     // Tabular summary
                     ui.label(
-                        RichText::new("Detailed Breakdown")
+                        RichText::new(tr(lang, TextKey::DetailedBreakdown).as_ref())
                             .strong()
                             .size(12.5)
                             .color(palette.text_primary),
@@ -618,7 +624,7 @@ pub fn show_file_ages_tab(
                     ui.painter().text(
                         Pos2::new(hdr.left() + 8.0, hdr.center().y),
                         Align2::LEFT_CENTER,
-                        "Age Bucket",
+                        tr(lang, TextKey::AgeBucket).as_ref(),
                         hdr_font.clone(),
                         palette.text_secondary,
                     );
@@ -626,16 +632,16 @@ pub fn show_file_ages_tab(
                     let x_alloc = hdr.left() + w_lbl + w_size + w_alloc - 6.0;
                     let x_files = hdr.left() + w_lbl + w_size + w_alloc + w_files - 6.0;
                     let x_pct = hdr.right() - 6.0;
-                    for (x, lbl) in [
-                        (x_size, "Size"),
-                        (x_alloc, "Allocated"),
-                        (x_files, "Files"),
-                        (x_pct, "Share"),
+                    for (x, key) in [
+                        (x_size, TextKey::ColSize),
+                        (x_alloc, TextKey::ColAllocated),
+                        (x_files, TextKey::ColFiles),
+                        (x_pct, TextKey::Share),
                     ] {
                         ui.painter().text(
                             Pos2::new(x, hdr.center().y),
                             Align2::RIGHT_CENTER,
-                            lbl,
+                            tr(lang, key).as_ref(),
                             hdr_font.clone(),
                             palette.text_secondary,
                         );
@@ -657,7 +663,7 @@ pub fn show_file_ages_tab(
                         ui.painter().text(
                             Pos2::new(r.left() + 20.0, r.center().y),
                             Align2::LEFT_CENTER,
-                            &bucket.label,
+                            age_bucket_label(lang, idx).as_ref(),
                             FontId::proportional(12.0),
                             palette.text_primary,
                         );

@@ -1,3 +1,4 @@
+use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::theme::{Palette, ThemeMode, draw_close_icon};
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
@@ -191,6 +192,7 @@ impl FeedbackModalState {
         &mut self,
         ctx: &egui::Context,
         palette: &Palette,
+        lang: AppLanguage,
         diag: FeedbackContext,
     ) -> FeedbackAction {
         if !self.open {
@@ -253,13 +255,13 @@ impl FeedbackModalState {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(
-                                    RichText::new("Send Feedback")
+                                    RichText::new(tr(lang, TextKey::SendFeedback).as_ref())
                                         .strong()
                                         .size(16.0)
                                         .color(palette.text_primary),
                                 );
                                 ui.label(
-                                    RichText::new("Report a bug or suggest a feature for BoughByte")
+                                    RichText::new(tr(lang, TextKey::FeedbackSubtitle).as_ref())
                                         .size(11.8)
                                         .color(palette.text_secondary),
                                 );
@@ -295,7 +297,7 @@ impl FeedbackModalState {
 
                         // Category Pills
                         ui.label(
-                            RichText::new("Category")
+                            RichText::new(tr(lang, TextKey::Category).as_ref())
                                 .strong()
                                 .size(11.5)
                                 .color(palette.text_secondary),
@@ -305,7 +307,12 @@ impl FeedbackModalState {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             for cat in FeedbackCategory::ALL {
                                 let active = self.category == cat;
-                                if category_pill(ui, cat.label(), active, palette) {
+                                let cat_key = match cat {
+                                    FeedbackCategory::Bug => TextKey::BugReport,
+                                    FeedbackCategory::Feature => TextKey::FeatureIdea,
+                                    FeedbackCategory::Other => TextKey::Other,
+                                };
+                                if category_pill(ui, tr(lang, cat_key).as_ref(), active, palette) {
                                     self.category = cat;
                                 }
                             }
@@ -316,7 +323,7 @@ impl FeedbackModalState {
                         // Title input with live category prefix hint
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Title")
+                                RichText::new(tr(lang, TextKey::Title).as_ref())
                                     .strong()
                                     .size(11.5)
                                     .color(palette.text_secondary),
@@ -353,7 +360,7 @@ impl FeedbackModalState {
 
                         // Details multiline input with contextual prompt hint
                         ui.label(
-                            RichText::new("Details")
+                            RichText::new(tr(lang, TextKey::Details).as_ref())
                                 .strong()
                                 .size(11.5)
                                 .color(palette.text_secondary),
@@ -401,11 +408,9 @@ impl FeedbackModalState {
                                 ui.set_width(ui.available_width());
                                 ui.checkbox(
                                     &mut self.include_app_info,
-                                    RichText::new(
-                                        "Include anonymous diagnostics (no paths or usernames)",
-                                    )
-                                    .size(12.0)
-                                    .color(palette.text_primary),
+                                    RichText::new(tr(lang, TextKey::IncludeDiagnostics).as_ref())
+                                        .size(12.0)
+                                        .color(palette.text_primary),
                                 );
                                 ui.label(
                                     RichText::new(diag.summary_line())
@@ -423,7 +428,7 @@ impl FeedbackModalState {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
                             let submit_btn = egui::Button::new(
-                                RichText::new("Send via GitHub Issues")
+                                RichText::new(tr(lang, TextKey::SendViaGithub).as_ref())
                                     .strong()
                                     .size(12.5)
                                     .color(if has_content {
@@ -455,11 +460,13 @@ impl FeedbackModalState {
                             }
 
                             let copy_btn = egui::Button::new(
-                                RichText::new("Copy Text").size(12.5).color(if has_content {
-                                    palette.text_secondary
-                                } else {
-                                    palette.text_muted
-                                }),
+                                RichText::new(tr(lang, TextKey::CopyText).as_ref())
+                                    .size(12.5)
+                                    .color(if has_content {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.text_muted
+                                    }),
                             )
                             .fill(palette.bg_panel)
                             .stroke(Stroke::new(1.0_f32, palette.border_subtle))

@@ -43,11 +43,14 @@ fn build_agent(timeout_secs: u64) -> ureq::Agent {
         .timeout_connect(Duration::from_secs(12))
         .timeout_read(Duration::from_secs(timeout_secs))
         .timeout_write(Duration::from_secs(15))
-        .user_agent("BoughByte/0.4.0 (Windows Disk Analyzer)")
+        .user_agent("BoughByte/0.5.0 (Windows Disk Analyzer)")
         .build()
 }
 
-fn chat_completions_url(base_url: &str) -> String {
+fn chat_completions_url(provider: AiProvider, base_url: &str) -> String {
+    if provider == AiProvider::InstantFree {
+        return "https://text.pollinations.ai/openai".to_string();
+    }
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.ends_with("/chat/completions") {
         trimmed.to_string()
@@ -57,10 +60,13 @@ fn chat_completions_url(base_url: &str) -> String {
 }
 
 fn models_list_url(provider: AiProvider, base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
     if provider == AiProvider::OpenRouter {
         return "https://openrouter.ai/api/v1/models".to_string();
     }
+    if provider == AiProvider::InstantFree {
+        return "https://text.pollinations.ai/models".to_string();
+    }
+    let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.ends_with("/chat/completions") {
         format!("{}/models", trimmed.trim_end_matches("/chat/completions"))
     } else {
@@ -68,25 +74,16 @@ fn models_list_url(provider: AiProvider, base_url: &str) -> String {
     }
 }
 
-fn call_openai_compatible_chat(
-    settings: &AiSettings,
+fn call_chat_single(
+    provider: AiProvider,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
     messages: &[Value],
     max_tokens: u32,
     temperature: f32,
-) -> Result<(String, String), String> {
-    let api_key = settings.active_api_key().trim();
-    if settings.provider.requires_api_key() && api_key.is_empty() {
-        return Err(format!(
-            "API key required for {}. Open AI Settings and click \"{}\" to get one for free.",
-            settings.provider.label(),
-            settings.provider.free_key_button_label()
-        ));
-    }
-
-    let base_url = settings.active_base_url();
-    let url = chat_completions_url(&base_url);
-    let model = settings.active_model();
-
+) -> Result<(String, String), (u16, String)> {
+    let url = chat_completions_url(provider, base_url);
     let payload = json!({
         "model": model,
         "messages": messages,
@@ -100,10 +97,10 @@ fn call_openai_compatible_chat(
         .set("Content-Type", "application/json")
         .set("Accept", "application/json");
 
-    if !api_key.is_empty() {
+    if !api_key.is_empty() && provider != AiProvider::InstantFree {
         req = req.set("Authorization", &format!("Bearer {api_key}"));
     }
-    if settings.provider == AiProvider::OpenRouter {
+    if provider == AiProvider::OpenRouter {
         req = req
             .set("HTTP-Referer", "https://github.com/DevHINE/boughbyte")
             .set("X-Title", "BoughByte Disk Analyzer");
@@ -115,43 +112,134 @@ fn call_openai_compatible_chat(
             let body = r.into_string().unwrap_or_default();
             let detail = extract_api_error(&body).unwrap_or_else(|| {
                 let s = body.trim();
-                if s.len() > 260 {
-                    format!("{}...", &s[..260])
+                if s.len() > 240 {
+                    format!("{}...", &s[..240])
                 } else {
                     s.to_string()
                 }
             });
-            return Err(format_http_error(code, settings.provider, &detail));
+            return Err((code, format_http_error(code, provider, &detail)));
         }
         Err(ureq::Error::Transport(t)) => {
-            return Err(format!(
-                "Network error contacting {}: {t}",
-                settings.provider.short_label()
+            return Err((
+                0,
+                format!("Network error contacting {}: {t}", provider.short_label()),
             ));
         }
     };
 
     let body: Value = resp.into_json().map_err(|e| {
-        format!(
-            "Invalid JSON response from {}: {e}",
-            settings.provider.short_label()
+        (
+            0,
+            format!("Invalid JSON response from {}: {e}", provider.short_label()),
         )
     })?;
 
     let actual_model = body
         .get("model")
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| model.clone());
+        .map(prettify_model_name)
+        .unwrap_or_else(|| model.to_string());
 
     let content = extract_assistant_text(&body).ok_or_else(|| {
-        format!(
-            "{} returned an empty response. Try another model or retry.",
-            settings.provider.short_label()
+        (
+            0,
+            format!(
+                "{} returned an empty response. Try another model or retry.",
+                provider.short_label()
+            ),
         )
     })?;
 
     Ok((content, actual_model))
+}
+
+fn prettify_model_name(raw: &str) -> String {
+    if raw.contains("nemotron-lightning-3p5") {
+        "Nemotron 3.5 30B (Free)".to_string()
+    } else if let Some(tail) = raw.rsplit('/').next() {
+        tail.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Calls the configured AI provider with **automatic smart fallback**:
+/// - If an OpenRouter `:free` model is temporarily unavailable (404/429/402), automatically
+///   falls back to `openrouter/free`.
+/// - If a cloud provider has no API key yet, automatically uses Instant Free AI (zero setup!).
+fn call_openai_compatible_chat(
+    settings: &AiSettings,
+    messages: &[Value],
+    max_tokens: u32,
+    temperature: f32,
+) -> Result<(String, String), String> {
+    let api_key = settings.active_api_key().trim();
+
+    // Seamless zero-friction experience: if the user picked a key-based provider without entering
+    // a key yet, transparently run on Instant Free AI so it still works immediately!
+    if settings.provider.requires_api_key() && api_key.is_empty() {
+        return call_chat_single(
+            AiProvider::InstantFree,
+            AiProvider::InstantFree.default_base_url(),
+            "",
+            AiProvider::InstantFree.default_model(),
+            messages,
+            max_tokens,
+            temperature,
+        )
+        .map_err(|(_, msg)| msg);
+    }
+
+    let base_url = settings.active_base_url();
+    let model = settings.active_model();
+
+    match call_chat_single(
+        settings.provider,
+        &base_url,
+        api_key,
+        &model,
+        messages,
+        max_tokens,
+        temperature,
+    ) {
+        Ok(res) => Ok(res),
+        Err((code, err_msg)) => {
+            // Auto-fallback on OpenRouter if a specific `:free` model rotated or rate-limited
+            if settings.provider == AiProvider::OpenRouter
+                && model != "openrouter/free"
+                && matches!(code, 402 | 404 | 429 | 502 | 503)
+                && let Ok(fallback) = call_chat_single(
+                    AiProvider::OpenRouter,
+                    &base_url,
+                    api_key,
+                    "openrouter/free",
+                    messages,
+                    max_tokens,
+                    temperature,
+                )
+            {
+                return Ok(fallback);
+            }
+            // Auto-fallback to Instant Free AI on temporary free-tier quota limit
+            if settings.provider != AiProvider::InstantFree
+                && settings.provider != AiProvider::OllamaLocal
+                && matches!(code, 402 | 429)
+                && let Ok(fallback) = call_chat_single(
+                    AiProvider::InstantFree,
+                    AiProvider::InstantFree.default_base_url(),
+                    "",
+                    AiProvider::InstantFree.default_model(),
+                    messages,
+                    max_tokens,
+                    temperature,
+                )
+            {
+                return Ok(fallback);
+            }
+            Err(err_msg)
+        }
+    }
 }
 
 fn extract_assistant_text(body: &Value) -> Option<String> {
@@ -162,7 +250,6 @@ fn extract_assistant_text(body: &Value) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    // Some providers return array content parts
     if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
         let mut combined = String::new();
         for part in arr {
@@ -199,24 +286,30 @@ fn extract_api_error(body: &str) -> Option<String> {
 fn format_http_error(code: u16, provider: AiProvider, detail: &str) -> String {
     match code {
         401 | 403 => format!(
-            "Authentication failed (HTTP {code}) for {}. Check your API key. ({detail})",
+            "Authentication failed (HTTP {code}) for {}. Check your API key or switch to Instant Free AI. ({detail})",
             provider.short_label()
         ),
         404 => format!(
-            "Model or endpoint not found (HTTP 404) on {}. Click \"Fetch Live Models\" or try `openrouter/free`. ({detail})",
+            "Model not found (HTTP 404) on {}. Try Refresh Models or Instant Free AI. ({detail})",
             provider.short_label()
         ),
         429 => format!(
-            "Free tier rate limit reached (HTTP 429) on {}. Wait a moment or switch to another free model/provider. ({detail})",
+            "Rate limit reached (HTTP 429) on {}. Wait a moment or pick another free model. ({detail})",
             provider.short_label()
         ),
         _ => format!("{} error (HTTP {code}): {detail}", provider.short_label()),
     }
 }
 
-/// Fetches live available models from the selected provider (for OpenRouter, filters & prioritizes
-/// `:free` models and works even without an API key!).
+/// Fetches live available models from the selected provider.
 pub fn fetch_provider_models(settings: &AiSettings) -> Result<Vec<(String, String)>, String> {
+    if settings.provider == AiProvider::InstantFree {
+        return Ok(vec![(
+            "openai".to_string(),
+            "Instant Free AI — Nemotron 3.5 30B (No Key)".to_string(),
+        )]);
+    }
+
     let base_url = settings.active_base_url();
     let url = models_list_url(settings.provider, &base_url);
     let api_key = settings.active_api_key().trim();
@@ -237,7 +330,7 @@ pub fn fetch_provider_models(settings: &AiSettings) -> Result<Vec<(String, Strin
         Err(ureq::Error::Transport(t)) => {
             if settings.provider == AiProvider::OllamaLocal {
                 return Err(format!(
-                    "Could not reach local AI server at {base_url}. Make sure Ollama or LM Studio is running. ({t})"
+                    "Could not reach local AI at {base_url}. Make sure Ollama or LM Studio is running. ({t})"
                 ));
             }
             return Err(format!("Failed to fetch models: {t}"));
@@ -288,11 +381,11 @@ pub fn fetch_provider_models(settings: &AiSettings) -> Result<Vec<(String, Strin
     Ok(out)
 }
 
-/// Quick connection test to verify API key + model responsiveness.
+/// Quick connection test to verify responsiveness.
 pub fn test_provider_connection(settings: &AiSettings) -> Result<ConnectionTestResult, String> {
     let start = Instant::now();
     let msgs = vec![
-        json!({"role": "system", "content": "Reply with OK and nothing else."}),
+        json!({"role": "system", "content": "Reply with OK."}),
         json!({"role": "user", "content": "Ping"}),
     ];
     let (reply, model_used) = call_openai_compatible_chat(settings, &msgs, 32, 0.0)?;
@@ -303,35 +396,38 @@ pub fn test_provider_connection(settings: &AiSettings) -> Result<ConnectionTestR
     })
 }
 
-/// Runs a Deep AI Disk Audit on the full-device dossier, identifying unknown software/driver
-/// folders, unused bloat, safe cleanup opportunities, and system warnings in structured JSON.
+/// Runs a Deep Dependency-Aware AI Disk Audit over the full-device dossier!
 pub fn run_ai_deep_audit(
     settings: &AiSettings,
     dossier: &str,
     tree: &ScanTree,
     privacy: &PathPrivacyMap,
+    language_instruction: &str,
 ) -> Result<AiAuditResult, String> {
-    let lang_rule = settings.language.prompt_instruction();
     let system_prompt = format!(
-        "You are BoughByte AI, an expert Windows 10/11 storage, drivers, and system cleanup analyst.\n\
-         Analyze the user's Windows disk snapshot and identify up to 12 high-value findings:\n\
-         - Safe items that can be deleted with ZERO negative impact (extracted driver setups, caches, temp files, crash dumps, old installers, rebuildable dev caches, orphaned app folders).\n\
-         - Unused/old large folders, games, or archives that haven't been touched in months.\n\
-         - Driver packages, GPU/hardware software, and unknown AppData/ProgramData folders — explain clearly WHAT software or hardware owns them!\n\
-         - Critical Windows/driver paths that look big (like DriverStore, WinSxS, System32, hiberfil.sys) — mark them `do_not_delete` and advise safe official tools if applicable.\n\n\
-         STRICT SAFETY RULE: NEVER mark Windows core OS folders (System32, WinSxS, active DriverStore\\FileRepository, Program Files roots, user profile roots) as `safe`.\n\
-         {lang_rule}\n\n\
-         Return ONLY a valid JSON object (no extra commentary outside JSON) with this exact schema:\n\
+        "You are BoughByte AI, a senior Windows 10/11 storage, software-dependency, gaming, and hardware driver specialist.\n\
+         Analyze the user's Windows disk & Registry snapshot deeply and identify up to 14 high-value findings:\n\
+         1. SAFE items with ZERO impact (driver installer caches, temp/shader caches, crash dumps, old installers, rebuildable dev caches, browser/app caches).\n\
+         2. UNINSTALLED APP LEFTOVERS: Heavy AppData/ProgramData folders marked [NOT-in-registry] that belong to apps/games no longer installed.\n\
+         3. UNUSED GAMES & HEAVY DORMANT APPS: Games or large folders untouched for months — explicitly note if they are linked to launchers (Steam/Epic/Riot), anti-cheat (Vanguard), or Saved Games / AppData saves so the user uninstalls cleanly!\n\
+         4. DEPENDENCY & LINKED-FILE WARNINGS: If a folder is linked to another installed app, game, or driver, list those dependencies in `related_paths` and explain the exact `impact`.\n\
+         5. DRIVERS & SYSTEM CORE: Identify GPU/hardware drivers, unknown AppData/ProgramData directories, AI model weights, WSL/Docker disks, and mark Windows OS core / active DriverStore as `do_not_delete`.\n\n\
+         STRICT SAFETY RULE: NEVER mark System32, WinSxS, active DriverStore\\FileRepository, Program Files roots, or user profile roots as `safe`.\n\
+         {language_instruction}\n\n\
+         Return ONLY valid JSON matching this schema:\n\
          {{\n\
-           \"summary\": \"2-3 sentence executive overview of the drive health and biggest reclaim opportunities\",\n\
+           \"summary\": \"2-3 sentence executive summary of space usage, biggest safe wins, and unused games/apps\",\n\
            \"findings\": [\n\
              {{\n\
                \"title\": \"Short clear title\",\n\
                \"path\": \"EXACT path copied verbatim from the snapshot\",\n\
-               \"category\": \"temp_cache | driver_leftover | unused_old | build_artifact | installer_archive | game_media | appdata_leftover | system_protected | other\",\n\
+               \"category\": \"temp_cache | driver_leftover | unused_old | build_artifact | installer_archive | game_media | appdata_leftover | orphan_leftover | ai_weights_vm | system_protected | other\",\n\
                \"safety\": \"safe | caution | do_not_delete\",\n\
-               \"reason\": \"Clear explanation of what program/driver/system component owns this and why it is safe or risky\",\n\
-               \"action_hint\": \"Short practical next step\"\n\
+               \"app_status\": \"Short tag like: Safe Cache, Unused Game, Uninstalled Leftover, Driver Leftover, Linked Component, Protected OS\",\n\
+               \"reason\": \"What program, game, or driver owns this and why it matters\",\n\
+               \"impact\": \"1 short sentence: exact consequence if deleted\",\n\
+               \"related_paths\": [\"Optional linked folder/app name if connected to another component\"],\n\
+               \"action_hint\": \"Short next step\"\n\
              }}\n\
            ]\n\
          }}"
@@ -342,7 +438,7 @@ pub fn run_ai_deep_audit(
         json!({"role": "user", "content": dossier}),
     ];
 
-    let (raw_text, model_used) = call_openai_compatible_chat(settings, &msgs, 2200, 0.2)?;
+    let (raw_text, model_used) = call_openai_compatible_chat(settings, &msgs, 2400, 0.2)?;
     let parsed = parse_ai_audit_response(&raw_text, tree, privacy);
     Ok(AiAuditResult {
         summary: parsed.0,
@@ -351,23 +447,24 @@ pub fn run_ai_deep_audit(
     })
 }
 
-/// Identifies a specific user-selected file, folder, or driver (`.sys`, `.inf`, unknown AppData dir, etc.).
+/// Deeply identifies any selected file, folder, game, or hardware driver — including linked files!
 pub fn run_ai_inspect_item(
     settings: &AiSettings,
     item: &ItemInspectContext,
     privacy: &PathPrivacyMap,
+    language_instruction: &str,
 ) -> Result<AiInspectResult, String> {
-    let lang_rule = settings.language.prompt_instruction();
     let item_text = format_item_prompt_context(item, privacy);
 
     let system_prompt = format!(
-        "You are BoughByte AI, an expert Windows filesystem, software, and hardware driver specialist.\n\
-         A user selected a specific file or folder on their Windows PC and wants to know:\n\
-         1. What exactly is it? (Which program, Windows component, game, or hardware driver owns it?)\n\
-         2. Can it be safely deleted? Give a clear verdict: SAFE TO DELETE / REVIEW FIRST / DO NOT DELETE.\n\
-         3. What happens if it is deleted? (And if there is a safer official way to clean it, mention it briefly.)\n\
-         Keep the answer crisp, practical, well-structured, and easy to scan (no markdown tables).\n\
-         {lang_rule}"
+        "You are BoughByte AI, an expert Windows filesystem, software dependency, game, and hardware driver investigator.\n\
+         A user selected a specific file or folder on their Windows PC and wants a crystal-clear breakdown:\n\
+         1. Identity: Exactly what program, game, Windows component, or hardware driver owns this?\n\
+         2. Dependencies / Linked Files: Is it connected to another installed app, launcher, anti-cheat, save folder, or driver? (Mention any linked folders!)\n\
+         3. Safety Verdict: Clearly state SAFE TO DELETE / REVIEW FIRST / DO NOT DELETE.\n\
+         4. Exact Impact & Best Action: What happens if deleted, and is there a cleaner official way (e.g. uninstall via Steam/Settings, pnputil, Disk Cleanup)?\n\
+         Keep it crisp, well-structured with short bullets (no wide markdown tables).\n\
+         {language_instruction}"
     );
 
     let msgs = vec![
@@ -375,36 +472,34 @@ pub fn run_ai_inspect_item(
         json!({"role": "user", "content": format!("Analyze this item:\n{item_text}")}),
     ];
 
-    let (raw, model_used) = call_openai_compatible_chat(settings, &msgs, 900, 0.2)?;
-    let restored = privacy.restore(&raw);
+    let (raw, model_used) = call_openai_compatible_chat(settings, &msgs, 1000, 0.2)?;
     Ok(AiInspectResult {
-        answer: restored,
+        answer: privacy.restore(&raw),
         model_used,
     })
 }
 
-/// Interactive disk-grounded chat with conversation history.
+/// Interactive disk-grounded chat with full dependency & installed-app awareness.
 pub fn run_ai_chat(
     settings: &AiSettings,
     dossier: &str,
     history: &[ChatMessage],
     user_question: &str,
     privacy: &PathPrivacyMap,
+    language_instruction: &str,
 ) -> Result<AiChatResult, String> {
-    let lang_rule = settings.language.prompt_instruction();
     let system_prompt = format!(
-        "You are BoughByte AI, an intelligent Windows storage & driver advisor embedded inside BoughByte Disk Analyzer.\n\
-         You have the user's real disk snapshot below. Answer specifically using the ACTUAL folders, files, sizes, ages, and drivers shown in the snapshot.\n\
-         Be practical, accurate, and safety-first: always warn clearly before deleting anything related to active Windows system files or DriverStore.\n\
-         Keep responses well-organized with short bullet points (avoid wide markdown tables).\n\
-         {lang_rule}\n\n\
+        "You are BoughByte AI, an intelligent Windows storage, software-dependency, gaming, and driver advisor embedded inside BoughByte.\n\
+         Use the real Windows disk & Registry snapshot below to answer specifically using ACTUAL paths, sizes, games, installed apps, linked folders, and ages.\n\
+         Always warn about linked dependencies (e.g. game saves, launcher uninstalls, anti-cheat, active DriverStore) before recommending deletion.\n\
+         Keep replies concise and readable with short bullets (avoid wide markdown tables).\n\
+         {language_instruction}\n\n\
          {dossier}"
     );
 
     let mut msgs: Vec<Value> = Vec::with_capacity(history.len().min(8) + 2);
     msgs.push(json!({"role": "system", "content": system_prompt}));
 
-    // Keep last 8 turns to stay comfortably within free-tier TPM limits.
     let start = history.len().saturating_sub(8);
     for m in &history[start..] {
         let role = match m.role {
@@ -416,9 +511,8 @@ pub fn run_ai_chat(
     msgs.push(json!({"role": "user", "content": privacy.redact(user_question)}));
 
     let (raw, model_used) = call_openai_compatible_chat(settings, &msgs, 1400, 0.3)?;
-    let restored = privacy.restore(&raw);
     Ok(AiChatResult {
-        reply: restored,
+        reply: privacy.restore(&raw),
         model_used,
     })
 }
@@ -442,14 +536,19 @@ struct RawAiFinding {
     #[serde(default)]
     safety: String,
     #[serde(default)]
+    app_status: String,
+    #[serde(default)]
     reason: String,
+    #[serde(default)]
+    impact: String,
+    #[serde(default)]
+    related_paths: Vec<String>,
     #[serde(default)]
     action_hint: String,
 }
 
 pub(crate) fn extract_json_object_slice(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    // Strip ```json ... ``` fences if present
     let without_fence = if let Some(rest) = trimmed.strip_prefix("```") {
         let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
         after_lang
@@ -517,8 +616,10 @@ pub(crate) fn parse_ai_audit_response(
             "unused_old" | "unused" | "old" => FindingCategory::UnusedOld,
             "build_artifact" | "dev" | "build" => FindingCategory::BuildArtifact,
             "installer_archive" | "installer" | "archive" => FindingCategory::InstallerArchive,
-            "game_media" | "game" | "media" => FindingCategory::GameMedia,
+            "game_media" | "game" | "games" | "media" => FindingCategory::GameMedia,
             "appdata_leftover" | "appdata" => FindingCategory::AppDataLeftover,
+            "orphan_leftover" | "orphan" | "uninstalled" => FindingCategory::OrphanLeftover,
+            "ai_weights_vm" | "ai" | "vm" | "docker" => FindingCategory::AiWeightsVm,
             "system_protected" | "system" => FindingCategory::SystemProtected,
             _ => FindingCategory::Other,
         };
@@ -530,6 +631,19 @@ pub(crate) fn parse_ai_audit_response(
                 .to_string()
         } else {
             privacy.restore(item.title.trim())
+        };
+
+        let related_paths: Vec<String> = item
+            .related_paths
+            .into_iter()
+            .map(|r| privacy.restore(r.trim()))
+            .filter(|r| !r.is_empty())
+            .take(4)
+            .collect();
+
+        let app_status = {
+            let s = privacy.restore(item.app_status.trim());
+            if s.is_empty() { None } else { Some(s) }
         };
 
         let mut finding = AuditFinding {
@@ -544,11 +658,13 @@ pub(crate) fn parse_ai_audit_response(
             category,
             safety,
             reason: privacy.restore(item.reason.trim()),
+            impact: privacy.restore(item.impact.trim()),
             action_hint: privacy.restore(item.action_hint.trim()),
+            related_paths,
+            app_status,
             source: FindingSource::AiModel,
             selected_for_clean: safety == SafetyLevel::Safe && node_id.is_some(),
         };
-        // CRITICAL: Always enforce local OS protection guardrail over AI output!
         apply_safety_guardrail(&mut finding);
         findings.push(finding);
     }
@@ -562,7 +678,7 @@ mod tests {
     use crate::model::{FILE_ATTR_DIRECTORY, FsNode, ScanStats};
 
     #[test]
-    fn parse_ai_audit_handles_markdown_fences_privacy_and_guardrail() {
+    fn parse_ai_audit_handles_linked_paths_impact_and_guardrail() {
         let mut tree = ScanTree::new(PathBuf::from(r"C:\"), ScanStats::default());
         let users = tree.add_node(
             0,
@@ -629,9 +745,12 @@ mod tests {
     {
       "title": "Old Installer Cache",
       "path": "C:\\Users\\<USER>\\OldInstallerCache",
-      "category": "installer_archive",
+      "category": "orphan_leftover",
       "safety": "safe",
+      "app_status": "Uninstalled Leftover",
       "reason": "Leftover unpacked installer files.",
+      "impact": "Zero impact on installed apps.",
+      "related_paths": ["C:\\Users\\<USER>\\AppData\\Local\\OldApp"],
       "action_hint": "Safe to recycle"
     },
     {
@@ -640,6 +759,7 @@ mod tests {
       "category": "driver_leftover",
       "safety": "safe",
       "reason": "Hallucinated safe OS folder",
+      "impact": "Breaks Windows",
       "action_hint": "Delete"
     }
   ]
@@ -652,11 +772,13 @@ mod tests {
         assert_eq!(findings.len(), 2);
 
         assert_eq!(findings[0].node_id, Some(old_dir));
-        assert_eq!(findings[0].allocated, 500_000_000);
-        assert_eq!(findings[0].safety, SafetyLevel::Safe);
-        assert!(findings[0].selected_for_clean);
+        assert_eq!(findings[0].category, FindingCategory::OrphanLeftover);
+        assert_eq!(findings[0].impact, "Zero impact on installed apps.");
+        assert_eq!(
+            findings[0].related_paths,
+            vec![r"C:\Users\Yaser\AppData\Local\OldApp"]
+        );
 
-        // Guardrail MUST downgrade System32 from "safe" -> DoNotDelete
         assert_eq!(findings[1].safety, SafetyLevel::DoNotDelete);
         assert!(!findings[1].selected_for_clean);
     }

@@ -1,3 +1,4 @@
+use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
     Palette, ThemeMode, draw_close_icon, draw_progress_bar, draw_search_icon, draw_shield_icon,
@@ -33,6 +34,7 @@ pub enum ToolbarAction {
     SetEnableScanCache(bool),
     ClearScanCache,
     SetTheme(ThemeMode),
+    SetLanguage(AppLanguage),
     SetExplorerContextMenu(bool),
     SetAlwaysRunAsAdmin(bool),
     ExportCsv,
@@ -64,6 +66,7 @@ pub struct ToolbarState<'a> {
     pub has_tree: bool,
     pub focus_filter: bool,
     pub theme_mode: ThemeMode,
+    pub lang: AppLanguage,
     pub update_status: &'a UpdateStatus,
 }
 
@@ -131,19 +134,19 @@ pub fn show_toolbar(
 
             let compact_admin = avail_w < 1050.0;
             let admin_w = if state.is_elevated || compact_admin {
-                68.0
+                72.0
             } else {
-                108.0
+                112.0
             };
             let upd_w = if matches!(state.update_status, UpdateStatus::Checking) {
-                86.0
+                90.0
             } else {
-                66.0
+                74.0
             };
             let compact_ai = avail_w < 960.0;
-            let ai_w = if compact_ai { 44.0 } else { 80.0 };
-            let feedback_w = 72.0;
-            let view_w = 54.0;
+            let ai_w = if compact_ai { 46.0 } else { 88.0 };
+            let feedback_w = 80.0;
+            let view_w = 58.0;
             let right_w =
                 ai_w + 6.0 + view_w + 6.0 + feedback_w + 6.0 + admin_w + 6.0 + upd_w;
             let (left_rect, right_rect) = split_disjoint_row(row_rect, right_w, 10.0);
@@ -187,6 +190,7 @@ pub fn show_toolbar(
                     &mut left_ui,
                     state.is_all_disks,
                     state.drives.len(),
+                    state.lang,
                     palette,
                 )
             {
@@ -211,7 +215,7 @@ pub fn show_toolbar(
             // Overflow dropdown ("Drives" if 0 inline, else "+N")
             if show_drive_overflow && inline_count < state.drives.len() {
                 let overflow_label = if inline_count == 0 {
-                    "Drives".to_string()
+                    tr(state.lang, TextKey::Drives).into_owned()
                 } else {
                     format!("+{}", state.drives.len() - inline_count)
                 };
@@ -248,7 +252,7 @@ pub fn show_toolbar(
 
             // Browse...
             let browse_btn = egui::Button::new(
-                RichText::new("Browse...")
+                RichText::new(tr(state.lang, TextKey::Browse).as_ref())
                     .size(12.2)
                     .color(palette.text_primary),
             )
@@ -269,7 +273,7 @@ pub fn show_toolbar(
             // Sync / Resync / Stop + optional live streaming telemetry when room permits
             if state.is_scanning {
                 let stop_btn = egui::Button::new(
-                    RichText::new("Stop")
+                    RichText::new(tr(state.lang, TextKey::Stop).as_ref())
                         .strong()
                         .size(12.0)
                         .color(Color32::WHITE),
@@ -306,10 +310,14 @@ pub fn show_toolbar(
                     );
                 }
             } else {
-                let label = if state.has_tree { "Resync" } else { "Sync" };
+                let label = if state.has_tree {
+                    tr(state.lang, TextKey::Resync)
+                } else {
+                    tr(state.lang, TextKey::Sync)
+                };
                 let enabled = state.current_target.is_some() || state.is_all_disks;
                 let scan_btn = egui::Button::new(
-                    RichText::new(label)
+                    RichText::new(label.as_ref())
                         .strong()
                         .size(12.0)
                         .color(if enabled {
@@ -351,9 +359,13 @@ pub fn show_toolbar(
             // Updates indicator
             let has_update = matches!(state.update_status, UpdateStatus::Available(_));
             let checking = matches!(state.update_status, UpdateStatus::Checking);
-            let upd_text = if checking { "Checking..." } else { "Updates" };
+            let upd_text = if checking {
+                tr(state.lang, TextKey::Checking)
+            } else {
+                tr(state.lang, TextKey::Updates)
+            };
             let upd_btn = egui::Button::new(
-                RichText::new(upd_text)
+                RichText::new(upd_text.as_ref())
                     .size(12.0)
                     .color(if has_update {
                         palette.accent
@@ -415,11 +427,16 @@ pub fn show_toolbar(
                     Pos2::new(a_rect.left() + 13.0, a_rect.center().y),
                     palette.warning,
                 );
+                let admin_lbl = if compact_admin {
+                    tr(state.lang, TextKey::Admin)
+                } else {
+                    tr(state.lang, TextKey::RunAsAdmin)
+                };
                 right_ui.painter().text(
                     Pos2::new(a_rect.left() + 25.0, a_rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    if compact_admin { "Admin" } else { "Run as Admin" },
-                    egui::FontId::proportional(11.8),
+                    admin_lbl.as_ref(),
+                    egui::FontId::proportional(11.6),
                     palette.text_secondary,
                 );
                 if a_resp
@@ -432,7 +449,7 @@ pub fn show_toolbar(
                 }
             } else {
                 let (rect, resp) =
-                    right_ui.allocate_exact_size(Vec2::new(68.0, 26.0), Sense::hover());
+                    right_ui.allocate_exact_size(Vec2::new(admin_w, 26.0), Sense::hover());
                 right_ui.painter().rect_filled(
                     rect,
                     CornerRadius::same(6),
@@ -452,8 +469,8 @@ pub fn show_toolbar(
                 right_ui.painter().text(
                     Pos2::new(rect.left() + 24.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    "Admin",
-                    egui::FontId::proportional(11.8),
+                    tr(state.lang, TextKey::Admin).as_ref(),
+                    egui::FontId::proportional(11.6),
                     palette.success,
                 );
                 resp.on_hover_text(
@@ -463,7 +480,7 @@ pub fn show_toolbar(
 
             // Feedback modal button (right-to-left placement -> visually between View and Admin)
             let feedback_btn = egui::Button::new(
-                RichText::new("Feedback")
+                RichText::new(tr(state.lang, TextKey::Feedback).as_ref())
                     .size(12.0)
                     .color(palette.text_secondary),
             )
@@ -479,18 +496,22 @@ pub fn show_toolbar(
                 action = ToolbarAction::OpenFeedback;
             }
 
-            // View Dropdown Menu (Panels, Columns, Display, Windows Integration)
+            // View Dropdown Menu (Panels, Columns, Display, Language, Windows Integration)
             if let Some(view_act) = show_view_menu(&mut right_ui, palette, state) {
                 action = view_act;
             }
 
             // AI Advisor primary accent button (visually leftmost in right cluster)
             let ai_active = state.show_right_panel && state.right_tab == RightTab::AiAdvisor;
-            let ai_label = if compact_ai { "AI" } else { "AI Advisor" };
+            let ai_label = if compact_ai {
+                tr(state.lang, TextKey::AiShort)
+            } else {
+                tr(state.lang, TextKey::AiAdvisor)
+            };
             let ai_btn = egui::Button::new(
-                RichText::new(ai_label)
+                RichText::new(ai_label.as_ref())
                     .strong()
-                    .size(12.0)
+                    .size(11.8)
                     .color(if ai_active {
                         palette.accent_btn_fg
                     } else {
@@ -608,16 +629,20 @@ pub fn show_toolbar(
                         let clear_w = if has_filter { 21.0 } else { 0.0 };
                         let input_w = (inner_w - 13.0 - 5.0 - clear_w).max(40.0);
                         let hint = if right_rect.width() < 175.0 {
-                            "Filter... (Ctrl+F)"
+                            tr(state.lang, TextKey::FilterShortHint)
                         } else {
-                            "Search / Filter... (Ctrl+F)"
+                            tr(state.lang, TextKey::SearchHint)
                         };
 
                         let filter_id = Id::new("toolbar_filter_input");
                         let edit = egui::TextEdit::singleline(filter_text)
                             .id(filter_id)
                             .frame(false)
-                            .hint_text(RichText::new(hint).size(12.0).color(palette.text_muted))
+                            .hint_text(
+                                RichText::new(hint.as_ref())
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            )
                             .desired_width(input_w);
                         let resp = ui.add(edit);
                         if state.focus_filter {
@@ -668,18 +693,50 @@ fn show_view_menu(
     state: &ToolbarState<'_>,
 ) -> Option<ToolbarAction> {
     let mut action: Option<ToolbarAction> = None;
+    let lang = state.lang;
 
     ui.menu_button(
-        RichText::new("View").size(12.2).color(palette.text_primary),
+        RichText::new(tr(lang, TextKey::View).as_ref())
+            .size(12.2)
+            .color(palette.text_primary),
         |ui| {
-            ui.set_min_width(255.0);
+            ui.set_min_width(265.0);
             ui.spacing_mut().item_spacing.y = 4.0;
 
+            // ── Language (10 Languages, Default English) ──
+            let lang_lbl = format!(
+                "{}: {}",
+                tr(lang, TextKey::Language),
+                shape_for_display(lang.native_name())
+            );
+            ui.menu_button(lang_lbl, |ui| {
+                ui.set_min_width(160.0);
+                for l in AppLanguage::ALL {
+                    let display = shape_for_display(l.native_name());
+                    if ui
+                        .selectable_label(
+                            l == lang,
+                            format!("{}  ({})", display, l.code().to_uppercase()),
+                        )
+                        .clicked()
+                    {
+                        action = Some(ToolbarAction::SetLanguage(l));
+                        ui.close_menu();
+                    }
+                }
+            });
+
+            ui.add_space(2.0);
+            ui.separator();
+
             // ── Panels ──
-            menu_section_header(ui, "Panels", palette);
+            menu_section_header(ui, tr(lang, TextKey::Panels).as_ref(), palette);
             let mut show_panel = state.show_right_panel;
             if ui
-                .checkbox(&mut show_panel, "Show Analysis Panel (Treemap & Charts)")
+                .checkbox(
+                    &mut show_panel,
+                    tr(lang, TextKey::ShowAnalysisPanel).as_ref(),
+                )
                 .changed()
             {
                 action = Some(ToolbarAction::SetShowRightPanel(show_panel));
@@ -689,14 +746,14 @@ fn show_view_menu(
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 for tab in RightTab::ALL {
                     let active = state.show_right_panel && state.right_tab == tab;
-                    let short = match tab {
-                        RightTab::Treemap => "Treemap",
-                        RightTab::Extensions => "Extensions",
-                        RightTab::TopFiles => "Top 100",
-                        RightTab::FileAges => "Ages",
-                        RightTab::AiAdvisor => "AI Advisor",
+                    let key = match tab {
+                        RightTab::Treemap => TextKey::TabTreemap,
+                        RightTab::Extensions => TextKey::TabExtensions,
+                        RightTab::TopFiles => TextKey::TabTopShort,
+                        RightTab::FileAges => TextKey::TabAgesShort,
+                        RightTab::AiAdvisor => TextKey::TabAiAdvisor,
                     };
-                    if mode_pill_btn(ui, short, active, palette) {
+                    if mode_pill_btn(ui, tr(lang, key).as_ref(), active, palette) {
                         action = Some(ToolbarAction::SelectRightTab(tab));
                         ui.close_menu();
                     }
@@ -707,24 +764,34 @@ fn show_view_menu(
             ui.separator();
 
             // ── Columns ──
-            menu_section_header(ui, "Columns", palette);
+            menu_section_header(ui, tr(lang, TextKey::Columns).as_ref(), palette);
             let mut cols = state.visible_columns;
             let mut cols_changed = false;
             ui.columns(2, |columns| {
-                cols_changed |= columns[0].checkbox(&mut cols.size, "Size").changed();
                 cols_changed |= columns[0]
-                    .checkbox(&mut cols.allocated, "Allocated")
+                    .checkbox(&mut cols.size, tr(lang, TextKey::ColSize).as_ref())
                     .changed();
-                cols_changed |= columns[0].checkbox(&mut cols.percent, "% Parent").changed();
                 cols_changed |= columns[0]
-                    .checkbox(&mut cols.change, "Change (Δ)")
-                    .on_hover_text("Show space freed/added since this target's session baseline")
+                    .checkbox(
+                        &mut cols.allocated,
+                        tr(lang, TextKey::ColAllocated).as_ref(),
+                    )
+                    .changed();
+                cols_changed |= columns[0]
+                    .checkbox(&mut cols.percent, tr(lang, TextKey::ColPercent).as_ref())
+                    .changed();
+                cols_changed |= columns[0]
+                    .checkbox(&mut cols.change, tr(lang, TextKey::ColChange).as_ref())
                     .changed();
 
-                cols_changed |= columns[1].checkbox(&mut cols.files, "Files").changed();
-                cols_changed |= columns[1].checkbox(&mut cols.folders, "Folders").changed();
                 cols_changed |= columns[1]
-                    .checkbox(&mut cols.modified, "Last Modified")
+                    .checkbox(&mut cols.files, tr(lang, TextKey::ColFiles).as_ref())
+                    .changed();
+                cols_changed |= columns[1]
+                    .checkbox(&mut cols.folders, tr(lang, TextKey::ColFolders).as_ref())
+                    .changed();
+                cols_changed |= columns[1]
+                    .checkbox(&mut cols.modified, tr(lang, TextKey::ColModified).as_ref())
                     .changed();
             });
             if cols_changed {
@@ -733,7 +800,7 @@ fn show_view_menu(
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Reset Column Widths")
+                        RichText::new(tr(lang, TextKey::ResetColumnWidths).as_ref())
                             .size(11.8)
                             .color(palette.text_secondary),
                     )
@@ -741,7 +808,6 @@ fn show_view_menu(
                     .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                     .corner_radius(CornerRadius::same(5)),
                 )
-                .on_hover_text("Restore all tree column widths to default (or double-click any header divider)")
                 .clicked()
             {
                 action = Some(ToolbarAction::ResetColumnWidths);
@@ -752,32 +818,35 @@ fn show_view_menu(
             ui.separator();
 
             // ── Display ──
-            menu_section_header(ui, "Display", palette);
+            menu_section_header(ui, tr(lang, TextKey::Display).as_ref(), palette);
 
-            ui.menu_button(format!("Units: {}", state.size_unit.label()), |ui| {
-                ui.set_min_width(110.0);
-                for u in SizeUnit::ALL {
-                    if ui
-                        .selectable_label(u == state.size_unit, u.label())
-                        .clicked()
-                    {
-                        action = Some(ToolbarAction::SetSizeUnit(u));
-                        ui.close_menu();
+            ui.menu_button(
+                format!("{}: {}", tr(lang, TextKey::Units), state.size_unit.label()),
+                |ui| {
+                    ui.set_min_width(110.0);
+                    for u in SizeUnit::ALL {
+                        if ui
+                            .selectable_label(u == state.size_unit, u.label())
+                            .clicked()
+                        {
+                            action = Some(ToolbarAction::SetSizeUnit(u));
+                            ui.close_menu();
+                        }
                     }
-                }
-            });
+                },
+            );
 
             ui.add_enabled_ui(state.has_tree, |ui| {
-                ui.menu_button("Expand Level", |ui| {
+                ui.menu_button(tr(lang, TextKey::ExpandLevel).as_ref(), |ui| {
                     ui.set_min_width(135.0);
-                    for (lbl, lvl) in [
-                        ("Level 1", 1usize),
-                        ("Level 2", 2),
-                        ("Level 3", 3),
-                        ("Expand All", usize::MAX),
-                        ("Collapse All", 0),
+                    for (key, lvl) in [
+                        (TextKey::Level1, 1usize),
+                        (TextKey::Level2, 2),
+                        (TextKey::Level3, 3),
+                        (TextKey::ExpandAll, usize::MAX),
+                        (TextKey::CollapseAll, 0),
                     ] {
-                        if ui.button(lbl).clicked() {
+                        if ui.button(tr(lang, key).as_ref()).clicked() {
                             action = Some(ToolbarAction::ExpandToLevel(lvl));
                             ui.close_menu();
                         }
@@ -787,7 +856,7 @@ fn show_view_menu(
 
             let mut group = state.group_files;
             if ui
-                .checkbox(&mut group, "Group Files in [N Files]")
+                .checkbox(&mut group, tr(lang, TextKey::GroupFiles).as_ref())
                 .changed()
             {
                 action = Some(ToolbarAction::ToggleGroupFiles);
@@ -795,7 +864,7 @@ fn show_view_menu(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Zoom:")
+                    RichText::new(tr(lang, TextKey::Zoom).as_ref())
                         .size(12.0)
                         .color(palette.text_secondary),
                 );
@@ -865,15 +934,25 @@ fn show_view_menu(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Theme:")
+                    RichText::new(tr(lang, TextKey::Theme).as_ref())
                         .size(12.0)
                         .color(palette.text_secondary),
                 );
                 ui.add_space(4.0);
-                if mode_pill_btn(ui, "Dark", state.theme_mode == ThemeMode::Dark, palette) {
+                if mode_pill_btn(
+                    ui,
+                    tr(lang, TextKey::Dark).as_ref(),
+                    state.theme_mode == ThemeMode::Dark,
+                    palette,
+                ) {
                     action = Some(ToolbarAction::SetTheme(ThemeMode::Dark));
                 }
-                if mode_pill_btn(ui, "Light", state.theme_mode == ThemeMode::Light, palette) {
+                if mode_pill_btn(
+                    ui,
+                    tr(lang, TextKey::Light).as_ref(),
+                    state.theme_mode == ThemeMode::Light,
+                    palette,
+                ) {
                     action = Some(ToolbarAction::SetTheme(ThemeMode::Light));
                 }
             });
@@ -882,13 +961,13 @@ fn show_view_menu(
             ui.separator();
 
             // ── Scan Cache (USN Delta) ──
-            menu_section_header(ui, "Scan Cache", palette);
+            menu_section_header(ui, tr(lang, TextKey::ScanCache).as_ref(), palette);
 
             let mut cache_enabled = state.enable_scan_cache;
             if ui
-                .checkbox(&mut cache_enabled, "Instant Scan Cache (USN Delta)")
-                .on_hover_text(
-                    "Open drives instantly from local binary cache and sync changes via NTFS USN Journal",
+                .checkbox(
+                    &mut cache_enabled,
+                    tr(lang, TextKey::EnableScanCache).as_ref(),
                 )
                 .changed()
             {
@@ -896,22 +975,22 @@ fn show_view_menu(
             }
 
             let cache_lbl = format!(
-                "Clear Scan Cache ({})",
+                "{} ({})",
+                tr(lang, TextKey::ClearScanCache),
                 format_bytes(state.cache_bytes, SizeUnit::Auto)
             );
-            let clear_cache_btn = egui::Button::new(
-                RichText::new(cache_lbl).size(11.8).color(if state.cache_bytes > 0 {
+            let clear_cache_btn = egui::Button::new(RichText::new(cache_lbl).size(11.8).color(
+                if state.cache_bytes > 0 {
                     palette.text_secondary
                 } else {
                     palette.text_muted
-                }),
-            )
+                },
+            ))
             .fill(palette.bg_panel)
             .stroke(Stroke::new(1.0_f32, palette.border_subtle))
             .corner_radius(CornerRadius::same(5));
             if ui
                 .add_enabled(state.cache_bytes > 0, clear_cache_btn)
-                .on_hover_text("Delete all cached binary scan snapshots from local AppData")
                 .clicked()
             {
                 action = Some(ToolbarAction::ClearScanCache);
@@ -922,15 +1001,14 @@ fn show_view_menu(
             ui.separator();
 
             // ── Windows Integration & Privileges ──
-            menu_section_header(ui, "Windows Integration & Privileges", palette);
+            menu_section_header(ui, tr(lang, TextKey::WindowsIntegration).as_ref(), palette);
 
             let mut ctx_menu = state.explorer_context_menu;
             if ui
                 .checkbox(
                     &mut ctx_menu,
-                    "Explorer Context Menu (\"Scan with BoughByte\")",
+                    tr(lang, TextKey::ExplorerContextMenu).as_ref(),
                 )
-                .on_hover_text("Add \"Scan with BoughByte\" to Windows Explorer right-click menu")
                 .changed()
             {
                 action = Some(ToolbarAction::SetExplorerContextMenu(ctx_menu));
@@ -938,9 +1016,9 @@ fn show_view_menu(
 
             let mut always_admin = state.always_run_as_admin;
             if ui
-                .checkbox(&mut always_admin, "Always Run as Administrator")
-                .on_hover_text(
-                    "Automatically request UAC elevation on startup for direct NTFS MFT speed",
+                .checkbox(
+                    &mut always_admin,
+                    tr(lang, TextKey::AlwaysRunAsAdmin).as_ref(),
                 )
                 .changed()
             {
@@ -951,16 +1029,18 @@ fn show_view_menu(
             ui.separator();
 
             // ── Export ──
-            menu_section_header(ui, "Export", palette);
+            menu_section_header(ui, tr(lang, TextKey::Export).as_ref(), palette);
             ui.add_enabled_ui(state.has_tree, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let csv_btn = egui::Button::new(
-                        RichText::new("Export CSV...").size(11.8).color(if state.has_tree {
-                            palette.text_secondary
-                        } else {
-                            palette.text_muted
-                        }),
+                        RichText::new(tr(lang, TextKey::ExportCsv).as_ref())
+                            .size(11.8)
+                            .color(if state.has_tree {
+                                palette.text_secondary
+                            } else {
+                                palette.text_muted
+                            }),
                     )
                     .fill(palette.bg_panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_subtle))
@@ -971,11 +1051,13 @@ fn show_view_menu(
                     }
 
                     let json_btn = egui::Button::new(
-                        RichText::new("Export JSON...").size(11.8).color(if state.has_tree {
-                            palette.text_secondary
-                        } else {
-                            palette.text_muted
-                        }),
+                        RichText::new(tr(lang, TextKey::ExportJson).as_ref())
+                            .size(11.8)
+                            .color(if state.has_tree {
+                                palette.text_secondary
+                            } else {
+                                palette.text_muted
+                            }),
                     )
                     .fill(palette.bg_panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_subtle))
@@ -1037,8 +1119,15 @@ fn draw_brand_mark(
     }
 }
 
-fn all_disks_chip_button(ui: &mut Ui, active: bool, drive_count: usize, palette: &Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(72.0, 26.0), Sense::click());
+fn all_disks_chip_button(
+    ui: &mut Ui,
+    active: bool,
+    drive_count: usize,
+    lang: AppLanguage,
+    palette: &Palette,
+) -> bool {
+    let label = tr(lang, TextKey::AllDisks);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(76.0, 26.0), Sense::click());
     let bg = if active {
         palette.accent_soft
     } else if resp.hovered() {
@@ -1062,7 +1151,7 @@ fn all_disks_chip_button(ui: &mut Ui, active: bool, drive_count: usize, palette:
         StrokeKind::Inside,
     );
 
-    // Crisp multi-bar mini icon + "All Disks" label
+    // Crisp multi-bar mini icon + localized "All Disks" label
     let dot_col = if active {
         palette.accent
     } else {
@@ -1076,11 +1165,15 @@ fn all_disks_chip_button(ui: &mut Ui, active: bool, drive_count: usize, palette:
             .rect_filled(bar, CornerRadius::same(1), dot_col);
     }
 
-    ui.painter().text(
+    let clip = Rect::from_min_max(
+        Pos2::new(lx + 10.0, rect.top()),
+        Pos2::new(rect.right() - 4.0, rect.bottom()),
+    );
+    ui.painter().with_clip_rect(clip).text(
         Pos2::new(lx + 11.0, cy),
         egui::Align2::LEFT_CENTER,
-        "All Disks",
-        egui::FontId::proportional(11.6),
+        label.as_ref(),
+        egui::FontId::proportional(11.4),
         if active {
             palette.accent
         } else {
