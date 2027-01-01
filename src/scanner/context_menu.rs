@@ -8,6 +8,7 @@ static NATIVE_MENU_DARK_MODE: AtomicBool = AtomicBool::new(true);
 pub enum BoughByteMenuAction {
     RescanFolder,
     FocusInTreemap,
+    AskAi,
     CopyFullPath,
 }
 
@@ -306,6 +307,7 @@ mod imp {
     const CMD_COPY_FULL_PATH: u32 = 0x7003;
     const CMD_MULTI_DELETE: u32 = 0x7004;
     const CMD_MULTI_OPEN_PARENT: u32 = 0x7005;
+    const CMD_ASK_AI: u32 = 0x7006;
 
     const HELPER_CLASS_NAME: PCWSTR = w!("BoughByteNativeContextMenuHost");
 
@@ -625,6 +627,8 @@ mod imp {
             insert_menu_string(hmenu, insert_pos, CMD_FOCUS_TREEMAP, "Focus in Treemap")?;
             insert_pos += 1;
         }
+        insert_menu_string(hmenu, insert_pos, CMD_ASK_AI, "Ask AI: What is this?")?;
+        insert_pos += 1;
         insert_menu_string(hmenu, insert_pos, CMD_COPY_FULL_PATH, "Copy Full Path")?;
         insert_pos += 1;
         insert_menu_separator(hmenu, insert_pos)?;
@@ -954,6 +958,7 @@ mod imp {
             CMD_FOCUS_TREEMAP => Ok(NativeMenuResult::Custom(
                 BoughByteMenuAction::FocusInTreemap,
             )),
+            CMD_ASK_AI => Ok(NativeMenuResult::Custom(BoughByteMenuAction::AskAi)),
             CMD_COPY_FULL_PATH => Ok(NativeMenuResult::Custom(BoughByteMenuAction::CopyFullPath)),
             id if (CMD_ID_FIRST..=CMD_ID_LAST).contains(&id) => {
                 let offset = (id - CMD_ID_FIRST) as usize;

@@ -1,3 +1,4 @@
+pub mod ai_advisor;
 pub mod charts;
 pub mod feedback;
 pub mod status_bar;
@@ -8,6 +9,7 @@ pub mod tree_view;
 pub mod treemap;
 pub mod update_banner;
 
+use crate::ui::ai_advisor::{AiAdvisorAction, AiAdvisorState, AiSubTab};
 use crate::ui::charts::{
     ChartsAction, show_extensions_tab, show_file_ages_tab, show_top_files_tab,
 };
@@ -26,6 +28,9 @@ use crate::ui::tree_view::{
 };
 use crate::ui::treemap::{TreemapAction, TreemapView};
 use crate::ui::update_banner::{UpdateBannerAction, UpdateBannerState};
+use boughbyte::ai::{
+    self, AiSettings, AuditFinding, ChatMessage, ChatRole, PathPrivacyMap, SafetyLevel,
+};
 use boughbyte::cache::{self, SyncOutcome};
 use boughbyte::model::{
     DisplayMode, DriveInfo, NodeId, ScanProgress, ScanStats, ScanTree, SizeUnit, SortColumn,
@@ -63,14 +68,16 @@ pub enum RightTab {
     Extensions,
     TopFiles,
     FileAges,
+    AiAdvisor,
 }
 
 impl RightTab {
-    pub const ALL: [RightTab; 4] = [
+    pub const ALL: [RightTab; 5] = [
         RightTab::Treemap,
         RightTab::Extensions,
         RightTab::TopFiles,
         RightTab::FileAges,
+        RightTab::AiAdvisor,
     ];
 
     pub fn label(self) -> &'static str {
@@ -79,6 +86,7 @@ impl RightTab {
             RightTab::Extensions => "Extensions",
             RightTab::TopFiles => "Top 100 Files",
             RightTab::FileAges => "File Ages",
+            RightTab::AiAdvisor => "AI Advisor",
         }
     }
 }
@@ -111,6 +119,7 @@ pub struct AppSettings {
     pub explorer_context_menu: bool,
     pub show_right_panel: bool,
     pub visible_columns: VisibleColumns,
+    pub ai: AiSettings,
 }
 
 impl Default for AppSettings {
@@ -136,6 +145,7 @@ impl Default for AppSettings {
             explorer_context_menu: true,
             show_right_panel: true,
             visible_columns: VisibleColumns::default(),
+            ai: AiSettings::default(),
         }
     }
 }
@@ -195,6 +205,7 @@ impl AppSettings {
                     h.clamp(Self::MIN_WINDOW_SIZE[1], Self::MAX_WINDOW_SIZE[1]),
                 ]
             });
+        self.ai = self.ai.sanitized();
         self
     }
 
@@ -399,6 +410,25 @@ enum ContextMenuReply {
     },
 }
 
+type AiModelsResult = Result<Vec<(String, String)>, String>;
+
+enum AiEvent {
+    DeepAuditDone {
+        tree_gen: u64,
+        result: Result<ai::client::AiAuditResult, String>,
+    },
+    InspectDone {
+        node_id: NodeId,
+        result: Result<ai::client::AiInspectResult, String>,
+    },
+    ChatDone {
+        result: Result<ai::client::AiChatResult, String>,
+    },
+    ConnectionTested {
+        result: Result<ai::client::ConnectionTestResult, String>,
+    },
+}
+
 struct PendingDeleteModal {
     items: Vec<(NodeId, PathBuf, String, u64)>,
     total_allocated: u64,
@@ -584,6 +614,10 @@ pub struct BoughByteApp {
     right_tab: RightTab,
     filter_text: String,
 
+    ai_advisor: AiAdvisorState,
+    ai_rx: Option<Receiver<AiEvent>>,
+    ai_models_rx: Option<Receiver<AiModelsResult>>,
+
     context_menu_rx: Option<Receiver<ContextMenuReply>>,
     pending_delete: Option<PendingDeleteModal>,
 
@@ -664,6 +698,9 @@ impl BoughByteApp {
                 .unwrap_or_else(Instant::now),
             right_tab: initial_right_tab,
             filter_text: String::new(),
+            ai_advisor: AiAdvisorState::default(),
+            ai_rx: None,
+            ai_models_rx: None,
             context_menu_rx: None,
             pending_delete: None,
             show_admin_modal,
@@ -846,6 +883,7 @@ impl BoughByteApp {
             RightTab::Extensions => "Extensions",
             RightTab::TopFiles => "Top 100",
             RightTab::FileAges => "File Ages",
+            RightTab::AiAdvisor => "AI Advisor",
         };
         let win = self
             .last_observed_window_size
@@ -1033,6 +1071,7 @@ impl BoughByteApp {
             let root_id = init_tree.root;
             self.tree_view.reset_for_tree(&init_tree);
             self.treemap.reset(root_id);
+            self.ai_advisor.reset_for_new_target();
             self.tree = Some(init_tree);
             self.tree_gen = self.tree_gen.wrapping_add(1);
         }
@@ -1279,6 +1318,7 @@ impl BoughByteApp {
             let root_id = init_tree.root;
             self.tree_view.reset_for_tree(&init_tree);
             self.treemap.reset(root_id);
+            self.ai_advisor.reset_for_new_target();
             self.tree = Some(init_tree);
             self.tree_gen = self.tree_gen.wrapping_add(1);
         }
@@ -1445,6 +1485,291 @@ impl BoughByteApp {
     fn stop_scan(&mut self) {
         if let Some(ref active) = self.active_scan {
             active.progress.cancel();
+        }
+    }
+
+    fn open_ai_advisor_tab(&mut self, sub_tab: AiSubTab) {
+        self.right_tab = RightTab::AiAdvisor;
+        self.settings.right_tab = RightTab::AiAdvisor;
+        self.settings.show_right_panel = true;
+        self.ai_advisor.sub_tab = sub_tab;
+        self.save_settings_now();
+        if self.tree.is_none() {
+            self.show_toast("Select a drive or folder to run AI Disk Advisor.", false);
+        } else {
+            self.ensure_local_audit_fresh();
+        }
+    }
+
+    fn ensure_local_audit_fresh(&mut self) {
+        if self.active_scan.is_some() {
+            return;
+        }
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        if tree.stats.is_partial {
+            return;
+        }
+        if self.ai_advisor.report.is_none() || self.ai_advisor.report_tree_gen != self.tree_gen {
+            self.run_local_audit_now();
+        }
+    }
+
+    fn run_local_audit_now(&mut self) {
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        let report = ai::analyzer::run_local_audit(
+            tree,
+            self.settings.ai.unused_days_threshold,
+            self.settings.ai.language,
+        );
+        self.ai_advisor.report = Some(report);
+        self.ai_advisor.report_tree_gen = self.tree_gen;
+        self.ai_advisor.last_error = None;
+    }
+
+    fn start_ai_deep_audit(&mut self) {
+        if self.ai_rx.is_some() {
+            return;
+        }
+        self.ensure_local_audit_fresh();
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        let local_report = self.ai_advisor.report.clone().unwrap_or_else(|| {
+            ai::analyzer::run_local_audit(
+                tree,
+                self.settings.ai.unused_days_threshold,
+                self.settings.ai.language,
+            )
+        });
+        let settings = self.settings.ai.clone();
+        let privacy = PathPrivacyMap::new(settings.anonymize_username);
+        let dossier = ai::analyzer::build_ai_disk_dossier(
+            tree,
+            &local_report,
+            &privacy,
+            settings.unused_days_threshold,
+        );
+        let tree_clone = tree.clone();
+        let tree_gen = self.tree_gen;
+
+        self.ai_advisor.last_error = None;
+        self.ai_advisor.busy_label = Some(format!(
+            "Analyzing disk with {} ({})...",
+            settings.provider.short_label(),
+            settings.active_model()
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        self.ai_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = ai::client::run_ai_deep_audit(&settings, &dossier, &tree_clone, &privacy);
+            let _ = tx.send(AiEvent::DeepAuditDone { tree_gen, result });
+        });
+    }
+
+    fn start_ai_inspect_item(&mut self, node_id: NodeId) {
+        if self.ai_rx.is_some() {
+            return;
+        }
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        let settings = self.settings.ai.clone();
+        let Some(item_ctx) =
+            ai::analyzer::build_item_inspect_context(tree, node_id, settings.language)
+        else {
+            return;
+        };
+        let privacy = PathPrivacyMap::new(settings.anonymize_username);
+
+        self.ai_advisor.last_error = None;
+        self.ai_advisor.inspect_node_id = Some(node_id);
+        self.ai_advisor.busy_label = Some(format!(
+            "Identifying '{}' with {}...",
+            item_ctx.name,
+            settings.provider.short_label()
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        self.ai_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = ai::client::run_ai_inspect_item(&settings, &item_ctx, &privacy);
+            let _ = tx.send(AiEvent::InspectDone { node_id, result });
+        });
+    }
+
+    fn start_ai_chat(&mut self, question: String) {
+        if self.ai_rx.is_some() || question.trim().is_empty() {
+            return;
+        }
+        self.ensure_local_audit_fresh();
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        let local_report = self.ai_advisor.report.clone().unwrap_or_else(|| {
+            ai::analyzer::run_local_audit(
+                tree,
+                self.settings.ai.unused_days_threshold,
+                self.settings.ai.language,
+            )
+        });
+        let settings = self.settings.ai.clone();
+        let privacy = PathPrivacyMap::new(settings.anonymize_username);
+        let dossier = ai::analyzer::build_ai_disk_dossier(
+            tree,
+            &local_report,
+            &privacy,
+            settings.unused_days_threshold,
+        );
+        let history = self.ai_advisor.chat_messages.clone();
+
+        self.ai_advisor.chat_messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: question.clone(),
+            model_label: None,
+        });
+        self.ai_advisor.last_error = None;
+        self.ai_advisor.busy_label = Some(format!(
+            "Thinking with {}...",
+            settings.provider.short_label()
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        self.ai_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result =
+                ai::client::run_ai_chat(&settings, &dossier, &history, &question, &privacy);
+            let _ = tx.send(AiEvent::ChatDone { result });
+        });
+    }
+
+    fn start_fetch_ai_models(&mut self) {
+        if self.ai_models_rx.is_some() {
+            return;
+        }
+        let settings = self.settings.ai.clone();
+        self.ai_advisor.fetching_models = true;
+        self.ai_advisor.last_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.ai_models_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = ai::client::fetch_provider_models(&settings);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn start_test_ai_connection(&mut self) {
+        if self.ai_rx.is_some() {
+            return;
+        }
+        let settings = self.settings.ai.clone();
+        self.ai_advisor.test_status = None;
+        self.ai_advisor.last_error = None;
+        self.ai_advisor.busy_label = Some(format!(
+            "Testing {} ({})...",
+            settings.provider.short_label(),
+            settings.active_model()
+        ));
+        let (tx, rx) = mpsc::channel();
+        self.ai_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = ai::client::test_provider_connection(&settings);
+            let _ = tx.send(AiEvent::ConnectionTested { result });
+        });
+    }
+
+    fn poll_ai(&mut self) {
+        if let Some(ref rx) = self.ai_models_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.ai_models_rx = None;
+            self.ai_advisor.fetching_models = false;
+            match res {
+                Ok(models) => {
+                    let count = models.len();
+                    self.ai_advisor.live_models = models;
+                    self.show_toast(format!("Loaded {count} live models."), false);
+                }
+                Err(err) => {
+                    self.ai_advisor.last_error = Some(err);
+                }
+            }
+        }
+
+        let Some(ref rx) = self.ai_rx else {
+            return;
+        };
+        let evt = match rx.try_recv() {
+            Ok(e) => e,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ai_rx = None;
+                self.ai_advisor.busy_label = None;
+                return;
+            }
+        };
+        self.ai_rx = None;
+        self.ai_advisor.busy_label = None;
+
+        match evt {
+            AiEvent::DeepAuditDone { tree_gen, result } => match result {
+                Ok(ai_res) => {
+                    let mut report = self.ai_advisor.report.take().unwrap_or_default();
+                    let ai_count = ai_res.findings.len();
+                    merge_ai_findings_into_report(&mut report.findings, ai_res.findings);
+                    report.ai_summary = Some(ai_res.summary);
+                    report.ai_model_used = Some(ai_res.model_used.clone());
+                    self.ai_advisor.report = Some(report);
+                    self.ai_advisor.report_tree_gen = tree_gen;
+                    self.show_toast(
+                        format!(
+                            "AI Deep Audit finished ({ai_count} insights via {})",
+                            ai_res.model_used
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    self.ai_advisor.last_error = Some(err);
+                }
+            },
+            AiEvent::InspectDone { node_id, result } => match result {
+                Ok(res) => {
+                    if self.ai_advisor.inspect_node_id == Some(node_id) {
+                        self.ai_advisor.inspect_answer = Some((res.answer, res.model_used));
+                    }
+                }
+                Err(err) => {
+                    self.ai_advisor.last_error = Some(err);
+                }
+            },
+            AiEvent::ChatDone { result } => match result {
+                Ok(res) => {
+                    self.ai_advisor.chat_messages.push(ChatMessage {
+                        role: ChatRole::Assistant,
+                        content: res.reply,
+                        model_label: Some(res.model_used),
+                    });
+                }
+                Err(err) => {
+                    self.ai_advisor.last_error = Some(err);
+                }
+            },
+            AiEvent::ConnectionTested { result } => match result {
+                Ok(ok) => {
+                    let msg = format!("Connected ({} ms) • {}", ok.latency_ms, ok.model_used);
+                    self.ai_advisor.test_status = Some((true, msg.clone()));
+                    self.show_toast(msg, false);
+                }
+                Err(err) => {
+                    self.ai_advisor.test_status = Some((false, "Connection failed".to_string()));
+                    self.ai_advisor.last_error = Some(err);
+                }
+            },
         }
     }
 
@@ -1976,6 +2301,9 @@ impl BoughByteApp {
                 self.tree_gen = self.tree_gen.wrapping_add(1);
                 self.tree_view.mark_dirty();
                 self.treemap.invalidate();
+                let deleted_paths: Vec<PathBuf> = targets.iter().map(|(_, p)| p.clone()).collect();
+                self.ai_advisor.remove_deleted_paths(&deleted_paths);
+                self.ai_advisor.report_tree_gen = self.tree_gen;
             }
         }
         if removed_count > 0 {
@@ -2165,6 +2493,20 @@ impl BoughByteApp {
                             .unwrap_or(tree.root)
                     };
                     self.treemap.set_root(focus_id);
+                }
+            }
+            Ok(NativeMenuResult::Custom(BoughByteMenuAction::AskAi)) => {
+                self.open_ai_advisor_tab(AiSubTab::Inspect);
+                self.tree_view.selected = Some(reply.node_id);
+                self.tree_view.selected_nodes.clear();
+                self.tree_view.selected_nodes.insert(reply.node_id);
+                if self.settings.ai.is_configured_for_cloud() {
+                    self.start_ai_inspect_item(reply.node_id);
+                } else {
+                    self.show_toast(
+                        "Inspecting locally — add a free AI key in Models tab for deep identification.",
+                        false,
+                    );
                 }
             }
             Ok(NativeMenuResult::Custom(BoughByteMenuAction::CopyFullPath)) => {
@@ -2911,6 +3253,7 @@ impl eframe::App for BoughByteApp {
         self.poll_drives_refresh();
         self.poll_context_menu(ctx);
         self.poll_updates();
+        self.poll_ai();
         self.track_window_size(ctx);
         self.flush_debounced_settings();
 
@@ -3134,6 +3477,9 @@ impl eframe::App for BoughByteApp {
                 self.settings.right_tab = tab;
                 self.settings.show_right_panel = true;
                 self.save_settings_now();
+                if tab == RightTab::AiAdvisor {
+                    self.ensure_local_audit_fresh();
+                }
             }
             ToolbarAction::SetVisibleColumns(cols) => {
                 self.settings.visible_columns = cols;
@@ -3216,6 +3562,14 @@ impl eframe::App for BoughByteApp {
             }
             ToolbarAction::ExportCsv => self.export_tree(false),
             ToolbarAction::ExportJson => self.export_tree(true),
+            ToolbarAction::OpenAiAdvisor => {
+                if self.settings.show_right_panel && self.right_tab == RightTab::AiAdvisor {
+                    self.ai_advisor.sub_tab = AiSubTab::Audit;
+                    self.ensure_local_audit_fresh();
+                } else {
+                    self.open_ai_advisor_tab(AiSubTab::Audit);
+                }
+            }
             ToolbarAction::OpenFeedback => self.feedback_modal.open_fresh(),
             ToolbarAction::CheckUpdates => self.start_update_check(true),
             ToolbarAction::ClearFilter => {
@@ -3291,9 +3645,14 @@ impl eframe::App for BoughByteApp {
         let mut tree_action = TreeAction::None;
         let mut treemap_action = TreemapAction::None;
         let mut charts_action = ChartsAction::None;
+        let mut ai_advisor_action = AiAdvisorAction::None;
         let mut hide_right_panel_clicked = false;
         let mut right_tab_clicked: Option<RightTab> = None;
         let mut splitter_changed = false;
+
+        if self.settings.show_right_panel && self.right_tab == RightTab::AiAdvisor {
+            self.ensure_local_audit_fresh();
+        }
 
         let anim_time = ctx.input(|i| i.time);
         let active_target_key = self.current_target_key();
@@ -3485,7 +3844,7 @@ impl eframe::App for BoughByteApp {
                             Vec2::new(close_w, bar_rect.height()),
                         );
 
-                        let compact_tabs = tabs_w < 332.0;
+                        let compact_tabs = tabs_w < 415.0;
                         let mut tabs_ui = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(tabs_rect)
@@ -3495,12 +3854,12 @@ impl eframe::App for BoughByteApp {
                         tabs_ui.spacing_mut().item_spacing.x = 2.0;
 
                         let tab_widths = if compact_tabs {
-                            let base = [60.0_f32, 72.0, 62.0, 48.0];
-                            let sum: f32 = base.iter().sum::<f32>() + 6.0;
+                            let base = [58.0_f32, 66.0, 56.0, 42.0, 62.0];
+                            let sum: f32 = base.iter().sum::<f32>() + 8.0;
                             let scale = (tabs_w / sum).min(1.0);
-                            base.map(|w| (w * scale).max(38.0))
+                            base.map(|w| (w * scale).max(34.0))
                         } else {
-                            [72.0, 82.0, 96.0, 72.0]
+                            [68.0, 78.0, 92.0, 68.0, 82.0]
                         };
 
                         for (idx, tab) in RightTab::ALL.iter().copied().enumerate() {
@@ -3511,6 +3870,7 @@ impl eframe::App for BoughByteApp {
                                     RightTab::Extensions => "Extensions",
                                     RightTab::TopFiles => "Top 100",
                                     RightTab::FileAges => "Ages",
+                                    RightTab::AiAdvisor => "AI",
                                 }
                             } else {
                                 tab.label()
@@ -3641,6 +4001,25 @@ impl eframe::App for BoughByteApp {
                                 self.settings.unit,
                             );
                         }
+                        RightTab::AiAdvisor => {
+                            let selected_ctx = self.tree_view.selected.and_then(|nid| {
+                                ai::analyzer::build_item_inspect_context(
+                                    tree,
+                                    nid,
+                                    self.settings.ai.language,
+                                )
+                            });
+                            ai_advisor_action = self.ai_advisor.show(
+                                &mut right_ui,
+                                &palette,
+                                &mut self.settings.ai,
+                                self.settings.unit,
+                                selected_ctx.as_ref(),
+                                true,
+                                charts_partial,
+                                anim_time,
+                            );
+                        }
                     }
                 }
             });
@@ -3654,6 +4033,9 @@ impl eframe::App for BoughByteApp {
             self.right_tab = tab;
             self.settings.right_tab = tab;
             self.save_settings_now();
+            if tab == RightTab::AiAdvisor {
+                self.ensure_local_audit_fresh();
+            }
         }
         if hide_right_panel_clicked {
             self.settings.show_right_panel = false;
@@ -3754,6 +4136,43 @@ impl eframe::App for BoughByteApp {
             ChartsAction::ShowNativeContextMenu(id) => self.open_native_context_menu(id),
         }
 
+        match ai_advisor_action {
+            AiAdvisorAction::None => {}
+            AiAdvisorAction::RunLocalAudit => {
+                self.run_local_audit_now();
+                self.show_toast("Smart Local Audit refreshed.", false);
+            }
+            AiAdvisorAction::RunDeepAiAudit => self.start_ai_deep_audit(),
+            AiAdvisorAction::InspectSelectedWithAi(nid) => self.start_ai_inspect_item(nid),
+            AiAdvisorAction::SendChat(q) => self.start_ai_chat(q),
+            AiAdvisorAction::ClearChat => {
+                self.ai_advisor.chat_messages.clear();
+            }
+            AiAdvisorAction::LocateNode(nid) => {
+                if let Some(ref tree) = self.tree {
+                    self.tree_view.reveal_and_select(
+                        tree,
+                        nid,
+                        &self.filter_text,
+                        self.settings.display_mode,
+                    );
+                }
+            }
+            AiAdvisorAction::DeleteNodes(ids) => self.request_delete_nodes(&ids),
+            AiAdvisorAction::OpenUrl(url) => {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            AiAdvisorAction::FetchModels => self.start_fetch_ai_models(),
+            AiAdvisorAction::TestConnection => self.start_test_ai_connection(),
+            AiAdvisorAction::SettingsChanged => {
+                self.mark_settings_dirty();
+            }
+            AiAdvisorAction::CopyText(text) => {
+                ctx.copy_text(text);
+                self.show_toast("Copied AI response to clipboard", false);
+            }
+        }
+
         // Overlays: Startup Admin Modal, Delete Confirmation Modal, Feedback Modal & Toast
         self.render_admin_startup_modal(ctx, &palette);
         self.render_delete_confirmation_modal(ctx, &palette);
@@ -3778,6 +4197,8 @@ impl eframe::App for BoughByteApp {
         if self.active_scan.is_some()
             || self.animated_counters.is_animating()
             || self.tree_view.is_animating()
+            || self.ai_rx.is_some()
+            || self.ai_models_rx.is_some()
         {
             ctx.request_repaint();
         } else if self.context_menu_rx.is_some()
@@ -3798,6 +4219,40 @@ impl eframe::App for BoughByteApp {
             ctx.request_repaint_after(wait);
         }
     }
+}
+
+fn merge_ai_findings_into_report(existing: &mut Vec<AuditFinding>, ai_findings: Vec<AuditFinding>) {
+    for ai_f in ai_findings {
+        let ai_path_lower = ai_f.path.to_string_lossy().to_ascii_lowercase();
+        if let Some(pos) = existing
+            .iter()
+            .position(|e| e.path.to_string_lossy().to_ascii_lowercase() == ai_path_lower)
+        {
+            // Keep stricter safety level between local rule and AI (never relax a Protected warning!)
+            let merged_safety = existing[pos].safety.max(ai_f.safety);
+            let mut updated = ai_f;
+            updated.safety = merged_safety;
+            if updated.allocated == 0 {
+                updated.allocated = existing[pos].allocated;
+                updated.size = existing[pos].size;
+                updated.file_count = existing[pos].file_count;
+                updated.node_id = updated.node_id.or(existing[pos].node_id);
+                updated.days_unused = updated.days_unused.or(existing[pos].days_unused);
+            }
+            if updated.safety != SafetyLevel::Safe {
+                updated.selected_for_clean = false;
+            }
+            existing[pos] = updated;
+        } else {
+            existing.push(ai_f);
+        }
+    }
+
+    existing.sort_by(|a, b| {
+        a.safety
+            .cmp(&b.safety)
+            .then_with(|| b.allocated.cmp(&a.allocated))
+    });
 }
 
 fn drive_card(ui: &mut Ui, drive: &DriveInfo, palette: &Palette) -> bool {

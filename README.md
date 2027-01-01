@@ -14,6 +14,7 @@ Grab the latest release from [**GitHub Releases**](https://github.com/DevHINE/bo
 
 ## Highlights
 
+- **AI Disk Advisor & External Free Models (`v0.4.0`)**: Built-in **Smart Cleanup Audit** (instant offline detection of safe caches, GPU/hardware driver installer leftovers, build artifacts, and dormant/unused files untouched for months) paired with **Deep AI Analysis**, **Inspect Selected Item ("Ask AI: What is this?")**, and **Disk-Grounded AI Chat**. Connects to external free AI providers with no credit card required (**OpenRouter `:free` / `openrouter/free`**, **Google Gemini Free Tier**, **Groq Free Tier**, **Pollinations.AI**), **100% offline Local AI (Ollama / LM Studio)**, or any custom OpenAI-compatible API — protected by a hard-coded OS/DriverStore **Safety Shield** and automatic username privacy redaction.
 - **Turbo Streaming, Instant Scan Cache & NTFS USN Delta Sync**: Direct NTFS Master File Table (MFT) scanning when elevated (with parallel Win32 `FindFirstFileExW` + `rayon` fallback) plus **All Disks** unified `This PC` scanning. Repeat scans load instantly from a compact local binary cache and sync changes via NTFS USN Journal deltas while the tree and treemap stream at 60fps.
 - **Calm Resizable Layout & UI Zoom**: Clean, high-contrast tree table with smooth draggable column resizing and instant `Ctrl+` / `Ctrl-` / `Ctrl+0` interface zoom.
 - **Full Unicode & Arabic (RTL) Support**: Renders international and right-to-left (Arabic/Hebrew) file and folder names accurately across the tree, treemap, and analysis panels.

@@ -37,6 +37,7 @@ pub enum ToolbarAction {
     SetAlwaysRunAsAdmin(bool),
     ExportCsv,
     ExportJson,
+    OpenAiAdvisor,
     OpenFeedback,
     CheckUpdates,
     ClearFilter,
@@ -139,9 +140,12 @@ pub fn show_toolbar(
             } else {
                 66.0
             };
+            let compact_ai = avail_w < 960.0;
+            let ai_w = if compact_ai { 44.0 } else { 80.0 };
             let feedback_w = 72.0;
             let view_w = 54.0;
-            let right_w = view_w + 6.0 + feedback_w + 6.0 + admin_w + 6.0 + upd_w;
+            let right_w =
+                ai_w + 6.0 + view_w + 6.0 + feedback_w + 6.0 + admin_w + 6.0 + upd_w;
             let (left_rect, right_rect) = split_disjoint_row(row_rect, right_w, 10.0);
 
             // ── Left Cluster (disjoint + clipped) ──
@@ -479,6 +483,40 @@ pub fn show_toolbar(
             if let Some(view_act) = show_view_menu(&mut right_ui, palette, state) {
                 action = view_act;
             }
+
+            // AI Advisor primary accent button (visually leftmost in right cluster)
+            let ai_active = state.show_right_panel && state.right_tab == RightTab::AiAdvisor;
+            let ai_label = if compact_ai { "AI" } else { "AI Advisor" };
+            let ai_btn = egui::Button::new(
+                RichText::new(ai_label)
+                    .strong()
+                    .size(12.0)
+                    .color(if ai_active {
+                        palette.accent_btn_fg
+                    } else {
+                        palette.accent
+                    }),
+            )
+            .fill(if ai_active {
+                palette.accent_btn_bg
+            } else {
+                palette.accent_soft
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                palette.accent.gamma_multiply(if ai_active { 0.85 } else { 0.55 }),
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(ai_w, 26.0));
+            if right_ui
+                .add(ai_btn)
+                .on_hover_text(
+                    "Open AI Disk Advisor (Safe Cleanup, Unused Files, Driver Recognition & Free AI Models)",
+                )
+                .clicked()
+            {
+                action = ToolbarAction::OpenAiAdvisor;
+            }
         });
 
     draw_hairline(ui, palette.border_subtle);
@@ -646,9 +684,9 @@ fn show_view_menu(
             {
                 action = Some(ToolbarAction::SetShowRightPanel(show_panel));
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(6.0);
-                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 for tab in RightTab::ALL {
                     let active = state.show_right_panel && state.right_tab == tab;
                     let short = match tab {
@@ -656,6 +694,7 @@ fn show_view_menu(
                         RightTab::Extensions => "Extensions",
                         RightTab::TopFiles => "Top 100",
                         RightTab::FileAges => "Ages",
+                        RightTab::AiAdvisor => "AI Advisor",
                     };
                     if mode_pill_btn(ui, short, active, palette) {
                         action = Some(ToolbarAction::SelectRightTab(tab));
@@ -1185,10 +1224,11 @@ mod tests {
                 let avail_w = (win_w / zoom - 24.0).max(240.0);
                 let row_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(avail_w, 28.0));
 
-                // Row 1 disjoint check (View + Feedback + Admin + Updates)
+                // Row 1 disjoint check (AI + View + Feedback + Admin + Updates)
                 let compact_admin = avail_w < 1050.0;
                 let admin_w = if compact_admin { 68.0 } else { 108.0 };
-                let right_w = 54.0 + 6.0 + 72.0 + 6.0 + admin_w + 6.0 + 66.0;
+                let ai_w = if avail_w < 960.0 { 44.0 } else { 80.0 };
+                let right_w = ai_w + 6.0 + 54.0 + 6.0 + 72.0 + 6.0 + admin_w + 6.0 + 66.0;
                 let (l1, r1) = split_disjoint_row(row_rect, right_w, 10.0);
                 assert!(
                     l1.right() + 9.9 <= r1.left(),

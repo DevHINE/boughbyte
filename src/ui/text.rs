@@ -158,6 +158,67 @@ pub fn shape_for_display(text: &str) -> Cow<'_, str> {
     Cow::Owned(reorder_bidi_visual(&shaped))
 }
 
+/// Word-wraps logical text to `max_chars_per_line` BEFORE applying Arabic shaping and per-line
+/// BiDi visual reordering so multi-line Arabic paragraphs (such as AI explanations and chat
+/// replies) read naturally from top line to bottom line inside egui.
+pub fn shape_multiline_for_display(text: &str, max_chars_per_line: usize) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+
+    let has_rtl = text
+        .chars()
+        .any(|c| is_arabic_script(c) || is_rtl_script(c));
+    if !has_rtl {
+        return Cow::Borrowed(text);
+    }
+
+    let limit = max_chars_per_line.max(18);
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut first_out_line = true;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !first_out_line {
+                out.push('\n');
+            }
+            first_out_line = false;
+            continue;
+        }
+
+        let mut cur = String::new();
+        let mut cur_len = 0usize;
+        for word in line.split_whitespace() {
+            let wlen = word.chars().count();
+            if cur_len > 0 && cur_len + 1 + wlen > limit {
+                if !first_out_line {
+                    out.push('\n');
+                }
+                first_out_line = false;
+                out.push_str(shape_for_display(&cur).as_ref());
+                cur.clear();
+                cur_len = 0;
+            }
+            if cur_len > 0 {
+                cur.push(' ');
+                cur_len += 1;
+            }
+            cur.push_str(word);
+            cur_len += wlen;
+        }
+        if !cur.is_empty() {
+            if !first_out_line {
+                out.push('\n');
+            }
+            first_out_line = false;
+            out.push_str(shape_for_display(&cur).as_ref());
+        }
+    }
+
+    Cow::Owned(out)
+}
+
 #[inline]
 fn is_arabic_script(c: char) -> bool {
     matches!(
@@ -664,6 +725,22 @@ mod tests {
             bala.chars().collect::<Vec<_>>(),
             vec!['\u{FEF8}', '\u{FE91}']
         );
+    }
+
+    #[test]
+    fn multiline_arabic_wraps_in_logical_order_before_visual_reordering() {
+        let text = "مجلد مؤقت يمكن حذفه بأمان بدون تأثير على جهازك";
+        let wrapped = shape_multiline_for_display(text, 20);
+        let lines: Vec<&str> = wrapped.lines().collect();
+        assert!(
+            lines.len() >= 2,
+            "expected Arabic sentence to wrap into >= 2 lines, got: {lines:?}"
+        );
+        // Line 1 must contain the beginning ("مجلد") rather than the end ("جهازك")
+        let shaped_first_word = shape_for_display("مجلد");
+        let shaped_last_word = shape_for_display("جهازك");
+        assert!(lines[0].contains(shaped_first_word.as_ref()));
+        assert!(lines.last().unwrap().contains(shaped_last_word.as_ref()));
     }
 
     #[test]
