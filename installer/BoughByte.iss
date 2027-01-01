@@ -1,9 +1,9 @@
 ; BoughByte Windows Setup Installer (Inno Setup 6)
 ; Build with:
-;   ISCC.exe /DMyAppVersion=0.5.1 installer\BoughByte.iss
+;   ISCC.exe /DMyAppVersion=0.6.0 installer\BoughByte.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.1"
+  #define MyAppVersion "0.6.0"
 #endif
 
 #define MyAppName "BoughByte"

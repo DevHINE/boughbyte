@@ -103,6 +103,7 @@ impl AppLanguage {
 }
 
 /// All localized UI string keys across BoughByte.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextKey {
     // Toolbar & top controls
@@ -287,6 +288,15 @@ pub enum TextKey {
     SafetySafe,
     SafetyReview,
     SafetyProtected,
+
+    // Optional AI Models menu item & First-Run Welcome Wizard
+    AiModelsMenu,
+    WelcomeTitle,
+    WelcomeSubtitle,
+    WelcomeChooseLang,
+    WelcomeChooseTheme,
+    WelcomeStartBtn,
+    AiSelectedBar,
 }
 
 /// Returns the raw localized string (unshaped) for `lang` and `key`.
@@ -468,6 +478,15 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (En, SafetySafe) => "SAFE",
         (En, SafetyReview) => "REVIEW",
         (En, SafetyProtected) => "PROTECTED",
+        (En, AiModelsMenu) => "AI Models...",
+        (En, WelcomeTitle) => "Welcome to BoughByte",
+        (En, WelcomeSubtitle) => {
+            "Fast disk analyzer with smart AI cleanup. Pick your preferences to get started."
+        }
+        (En, WelcomeChooseLang) => "Language",
+        (En, WelcomeChooseTheme) => "Appearance",
+        (En, WelcomeStartBtn) => "Start Using BoughByte",
+        (En, AiSelectedBar) => "Ask AI about:",
 
         // ── ARABIC (العربية) ──
         (Ar, AllDisks) => "كل الأقراص",
@@ -639,6 +658,13 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ar, SafetySafe) => "آمن",
         (Ar, SafetyReview) => "مراجعة",
         (Ar, SafetyProtected) => "محمي",
+        (Ar, AiModelsMenu) => "موديلات الـ AI...",
+        (Ar, WelcomeTitle) => "أهلاً بك في BoughByte",
+        (Ar, WelcomeSubtitle) => "محلل مساحة سريع مع ذكاء اصطناعي للتنظيف. اختر لغتك ومظهرك للبدء.",
+        (Ar, WelcomeChooseLang) => "اللغة",
+        (Ar, WelcomeChooseTheme) => "المظهر",
+        (Ar, WelcomeStartBtn) => "ابدأ الآن",
+        (Ar, AiSelectedBar) => "اسأل AI عن:",
 
         // ── SPANISH (Español) ──
         (Es, AllDisks) => "Todos",
@@ -814,6 +840,15 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Es, SafetySafe) => "SEGURO",
         (Es, SafetyReview) => "REVISAR",
         (Es, SafetyProtected) => "PROTEGIDO",
+        (Es, AiModelsMenu) => "Modelos IA...",
+        (Es, WelcomeTitle) => "Bienvenido a BoughByte",
+        (Es, WelcomeSubtitle) => {
+            "Analizador rápido de disco con IA. Elige tus preferencias para empezar."
+        }
+        (Es, WelcomeChooseLang) => "Idioma",
+        (Es, WelcomeChooseTheme) => "Apariencia",
+        (Es, WelcomeStartBtn) => "Empezar",
+        (Es, AiSelectedBar) => "Preguntar sobre:",
 
         // ── FRENCH (Français) ──
         (Fr, AllDisks) => "Tous disques",
@@ -985,6 +1020,13 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Fr, SafetySafe) => "SÛR",
         (Fr, SafetyReview) => "VÉRIFIER",
         (Fr, SafetyProtected) => "PROTÉGÉ",
+        (Fr, AiModelsMenu) => "Modèles IA...",
+        (Fr, WelcomeTitle) => "Bienvenue sur BoughByte",
+        (Fr, WelcomeSubtitle) => "Analyseur de disque rapide avec IA. Choisissez vos préférences.",
+        (Fr, WelcomeChooseLang) => "Langue",
+        (Fr, WelcomeChooseTheme) => "Apparence",
+        (Fr, WelcomeStartBtn) => "Commencer",
+        (Fr, AiSelectedBar) => "Question sur :",
 
         // ── GERMAN (Deutsch) ──
         (De, AllDisks) => "Alle Laufw.",
@@ -1156,6 +1198,13 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (De, SafetySafe) => "SICHER",
         (De, SafetyReview) => "PRÜFEN",
         (De, SafetyProtected) => "GESCHÜTZT",
+        (De, AiModelsMenu) => "KI-Modelle...",
+        (De, WelcomeTitle) => "Willkommen bei BoughByte",
+        (De, WelcomeSubtitle) => "Schneller Speicher-Analyzer mit KI. Wähle deine Einstellungen.",
+        (De, WelcomeChooseLang) => "Sprache",
+        (De, WelcomeChooseTheme) => "Design",
+        (De, WelcomeStartBtn) => "Jetzt starten",
+        (De, AiSelectedBar) => "KI fragen zu:",
 
         // ── TURKISH (Türkçe) ──
         (Tr, AllDisks) => "Tüm Diskler",
@@ -1327,6 +1376,15 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Tr, SafetySafe) => "GÜVENLİ",
         (Tr, SafetyReview) => "İNCELE",
         (Tr, SafetyProtected) => "KORUMALI",
+        (Tr, AiModelsMenu) => "YZ Modelleri...",
+        (Tr, WelcomeTitle) => "BoughByte'a Hoş Geldiniz",
+        (Tr, WelcomeSubtitle) => {
+            "Yapay zekalı hızlı disk analizcisi. Başlamak için tercihlerinizi seçin."
+        }
+        (Tr, WelcomeChooseLang) => "Dil",
+        (Tr, WelcomeChooseTheme) => "Görünüm",
+        (Tr, WelcomeStartBtn) => "Başla",
+        (Tr, AiSelectedBar) => "YZ'ye sor:",
 
         // ── RUSSIAN (Русский) ──
         (Ru, AllDisks) => "Все диски",
@@ -1498,6 +1556,13 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ru, SafetySafe) => "БЕЗОПАСНО",
         (Ru, SafetyReview) => "ПРОВЕРИТЬ",
         (Ru, SafetyProtected) => "ЗАЩИЩЕНО",
+        (Ru, AiModelsMenu) => "Модели ИИ...",
+        (Ru, WelcomeTitle) => "Добро пожаловать в BoughByte",
+        (Ru, WelcomeSubtitle) => "Быстрый анализатор дисков с ИИ. Выберите язык и тему для начала.",
+        (Ru, WelcomeChooseLang) => "Язык",
+        (Ru, WelcomeChooseTheme) => "Оформление",
+        (Ru, WelcomeStartBtn) => "Начать",
+        (Ru, AiSelectedBar) => "Спросить ИИ о:",
 
         // ── SIMPLIFIED CHINESE (中文) ──
         (Zh, AllDisks) => "所有磁盘",
@@ -1665,6 +1730,13 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Zh, SafetySafe) => "安全",
         (Zh, SafetyReview) => "审查",
         (Zh, SafetyProtected) => "受保护",
+        (Zh, AiModelsMenu) => "AI 模型...",
+        (Zh, WelcomeTitle) => "欢迎使用 BoughByte",
+        (Zh, WelcomeSubtitle) => "高速磁盘分析与智能 AI 清理。请选择您的语言与外观。",
+        (Zh, WelcomeChooseLang) => "语言",
+        (Zh, WelcomeChooseTheme) => "外观",
+        (Zh, WelcomeStartBtn) => "开始使用",
+        (Zh, AiSelectedBar) => "向 AI 询问:",
 
         // ── JAPANESE (日本語) ──
         (Ja, AllDisks) => "全ドライブ",
@@ -1832,6 +1904,15 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ja, SafetySafe) => "安全",
         (Ja, SafetyReview) => "確認",
         (Ja, SafetyProtected) => "保護",
+        (Ja, AiModelsMenu) => "AIモデル...",
+        (Ja, WelcomeTitle) => "BoughByte へようこそ",
+        (Ja, WelcomeSubtitle) => {
+            "高速ディスク分析＆AIクリーンアップ。言語とテーマを選択してください。"
+        }
+        (Ja, WelcomeChooseLang) => "言語",
+        (Ja, WelcomeChooseTheme) => "テーマ",
+        (Ja, WelcomeStartBtn) => "はじめる",
+        (Ja, AiSelectedBar) => "AIに聞く:",
 
         // ── KOREAN (한국어) ──
         (Ko, AllDisks) => "전체 디스크",
@@ -2001,6 +2082,13 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ko, SafetySafe) => "안전",
         (Ko, SafetyReview) => "검토",
         (Ko, SafetyProtected) => "보호됨",
+        (Ko, AiModelsMenu) => "AI 모델...",
+        (Ko, WelcomeTitle) => "BoughByte에 오신 것을 환영합니다",
+        (Ko, WelcomeSubtitle) => "AI 기반 고속 디스크 분석기. 시작할 언어와 테마를 선택하세요.",
+        (Ko, WelcomeChooseLang) => "언어",
+        (Ko, WelcomeChooseTheme) => "테마",
+        (Ko, WelcomeStartBtn) => "시작하기",
+        (Ko, AiSelectedBar) => "AI에게 묻기:",
     }
 }
 

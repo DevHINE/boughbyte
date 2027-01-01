@@ -177,16 +177,21 @@ mod imp {
         }
     }
 
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     pub fn open_in_explorer(path: &Path) -> Result<(), String> {
-        if path.is_dir() {
+        let clean = crate::scanner::context_menu::normalize_shell_path(path);
+        if clean.is_dir() {
             Command::new("explorer.exe")
-                .arg(path)
+                .arg(&clean)
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("Failed to open Explorer: {e}"))?;
         } else {
-            let raw = format!("/select,\"{}\"", path.to_string_lossy());
+            let raw = format!("/select,\"{}\"", clean.to_string_lossy());
             Command::new("explorer.exe")
                 .raw_arg(raw)
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("Failed to select file in Explorer: {e}"))?;
         }
@@ -194,7 +199,8 @@ mod imp {
     }
 
     pub fn show_properties(path: &Path) -> Result<(), String> {
-        let wide = to_wide_null(path.as_os_str());
+        let clean = crate::scanner::context_menu::normalize_shell_path(path);
+        let wide = to_wide_null(clean.as_os_str());
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_INVOKEIDLIST,
@@ -208,7 +214,27 @@ mod imp {
             .map_err(|e| format!("Failed to open Properties dialog: {e}"))
     }
 
-    pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    fn normalize_recycle_path(path: &Path) -> PathBuf {
+        let normalized = crate::scanner::context_menu::normalize_shell_path(path);
+        let s = normalized.to_string_lossy();
+        // Strip trailing backslashes on non-drive paths (`C:\Temp\` -> `C:\Temp`) because
+        // `SHFileOperationW` rejects trailing slashes with DE_INVALIDFILES (code 124).
+        let trimmed = if s.len() > 3 {
+            s.trim_end_matches('\\')
+        } else {
+            s.as_ref()
+        };
+        let abs = if Path::new(trimmed).is_absolute() {
+            PathBuf::from(trimmed)
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(trimmed))
+                .unwrap_or_else(|_| PathBuf::from(trimmed))
+        };
+        crate::scanner::context_menu::normalize_shell_path(&abs)
+    }
+
+    fn sh_delete_to_recycle_bin(path: &Path) -> Result<(), i32> {
         let wide = to_wide_double_null(path.as_os_str());
         let mut op = SHFILEOPSTRUCTW {
             hwnd: HWND::default(),
@@ -221,8 +247,67 @@ mod imp {
         let code = unsafe { SHFileOperationW(&mut op) };
         if code == 0 && !op.fAnyOperationsAborted.as_bool() {
             Ok(())
+        } else if code == 0 {
+            Err(1223) // User/system aborted
         } else {
-            Err(format!("Failed to move item to Recycle Bin (code {code})"))
+            Err(code)
+        }
+    }
+
+    fn friendly_recycle_error(code: i32) -> String {
+        match code {
+            2 | 3 => "Item no longer exists on disk.".to_string(),
+            5 | 120 => {
+                "Access denied — run BoughByte as Administrator or close apps using this item."
+                    .to_string()
+            }
+            32 | 33 => "Item is currently in use by Windows or another program.".to_string(),
+            124 => {
+                "Windows could not recycle this path directly (invalid, protected, or locked path)."
+                    .to_string()
+            }
+            1223 => "Delete operation was cancelled.".to_string(),
+            _ => format!("Could not move item to Recycle Bin (Windows error {code})."),
+        }
+    }
+
+    pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+        let clean = normalize_recycle_path(path);
+        if !clean.exists() {
+            // Already removed on disk
+            return Ok(());
+        }
+
+        // Reject drive roots cleanly before calling Shell API
+        let s = clean.to_string_lossy();
+        if s.len() <= 3 && s.as_bytes().get(1) == Some(&b':') {
+            return Err("Cannot delete a drive root.".to_string());
+        }
+
+        match sh_delete_to_recycle_bin(&clean) {
+            Ok(()) => Ok(()),
+            Err(first_code) => {
+                // If recycling a directory (e.g. `Windows\Temp` or browser `Cache`) failed because
+                // one or more files inside are locked or have long paths, recycle every removable
+                // child inside it so cleanup still frees space cleanly!
+                if clean.is_dir()
+                    && let Ok(entries) = std::fs::read_dir(&clean)
+                {
+                    let mut recycled_any = false;
+                    for entry in entries.flatten() {
+                        let child = normalize_recycle_path(&entry.path());
+                        if sh_delete_to_recycle_bin(&child).is_ok() {
+                            recycled_any = true;
+                        }
+                    }
+                    if recycled_any {
+                        // Try removing the now-emptied folder itself (ignore if still locked by OS)
+                        let _ = sh_delete_to_recycle_bin(&clean);
+                        return Ok(());
+                    }
+                }
+                Err(friendly_recycle_error(first_code))
+            }
         }
     }
 

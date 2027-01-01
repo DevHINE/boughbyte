@@ -624,8 +624,6 @@ mod imp {
                 "Resync Folder in BoughByte",
             )?;
             insert_pos += 1;
-            insert_menu_string(hmenu, insert_pos, CMD_FOCUS_TREEMAP, "Focus in Treemap")?;
-            insert_pos += 1;
         }
         insert_menu_string(hmenu, insert_pos, CMD_ASK_AI, "Ask AI: What is this?")?;
         insert_pos += 1;

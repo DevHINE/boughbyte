@@ -1,3 +1,4 @@
+use crate::ui::AppSettings;
 use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
@@ -5,7 +6,6 @@ use crate::ui::theme::{
     toolbar_divider, truncate_middle,
 };
 use crate::ui::tree_view::VisibleColumns;
-use crate::ui::{AppSettings, RightTab};
 use boughbyte::model::{DriveInfo, ProgressSnapshot, SizeUnit, format_bytes, format_count};
 use boughbyte::updater::UpdateStatus;
 use egui::{
@@ -27,7 +27,7 @@ pub enum ToolbarAction {
     ExpandToLevel(usize), // 0 = Collapse All, usize::MAX = Expand All
     ToggleGroupFiles,
     SetShowRightPanel(bool),
-    SelectRightTab(RightTab),
+    OpenAiModelsModal,
     SetVisibleColumns(VisibleColumns),
     ResetColumnWidths,
     SetUiZoom(f32),
@@ -56,7 +56,6 @@ pub struct ToolbarState<'a> {
     pub size_unit: SizeUnit,
     pub group_files: bool,
     pub show_right_panel: bool,
-    pub right_tab: RightTab,
     pub visible_columns: VisibleColumns,
     pub ui_zoom: f32,
     pub enable_scan_cache: bool,
@@ -501,8 +500,8 @@ pub fn show_toolbar(
                 action = view_act;
             }
 
-            // AI Advisor primary accent button (visually leftmost in right cluster)
-            let ai_active = state.show_right_panel && state.right_tab == RightTab::AiAdvisor;
+            // AI Assistant toggle button (visually leftmost in right cluster)
+            let ai_active = state.show_right_panel;
             let ai_label = if compact_ai {
                 tr(state.lang, TextKey::AiShort)
             } else {
@@ -729,90 +728,75 @@ fn show_view_menu(
             ui.add_space(2.0);
             ui.separator();
 
-            // ── Panels ──
-            menu_section_header(ui, tr(lang, TextKey::Panels).as_ref(), palette);
+            // ── AI Assistant (Simple toggle + Optional Models modal) ──
             let mut show_panel = state.show_right_panel;
             if ui
-                .checkbox(
-                    &mut show_panel,
-                    tr(lang, TextKey::ShowAnalysisPanel).as_ref(),
-                )
+                .checkbox(&mut show_panel, tr(lang, TextKey::AiAdvisor).as_ref())
                 .changed()
             {
                 action = Some(ToolbarAction::SetShowRightPanel(show_panel));
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(6.0);
-                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-                for tab in RightTab::ALL {
-                    let active = state.show_right_panel && state.right_tab == tab;
-                    let key = match tab {
-                        RightTab::Treemap => TextKey::TabTreemap,
-                        RightTab::Extensions => TextKey::TabExtensions,
-                        RightTab::TopFiles => TextKey::TabTopShort,
-                        RightTab::FileAges => TextKey::TabAgesShort,
-                        RightTab::AiAdvisor => TextKey::TabAiAdvisor,
-                    };
-                    if mode_pill_btn(ui, tr(lang, key).as_ref(), active, palette) {
-                        action = Some(ToolbarAction::SelectRightTab(tab));
-                        ui.close_menu();
-                    }
-                }
-            });
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(tr(lang, TextKey::AiModelsMenu).as_ref())
+                            .size(11.8)
+                            .color(palette.accent),
+                    )
+                    .fill(palette.accent_soft)
+                    .stroke(Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(5)),
+                )
+                .clicked()
+            {
+                action = Some(ToolbarAction::OpenAiModelsModal);
+                ui.close_menu();
+            }
 
             ui.add_space(2.0);
             ui.separator();
 
-            // ── Columns ──
-            menu_section_header(ui, tr(lang, TextKey::Columns).as_ref(), palette);
-            let mut cols = state.visible_columns;
-            let mut cols_changed = false;
-            ui.columns(2, |columns| {
-                cols_changed |= columns[0]
+            // ── Columns (clean submenu to keep View simple!) ──
+            ui.menu_button(tr(lang, TextKey::Columns).as_ref(), |ui| {
+                ui.set_min_width(180.0);
+                let mut cols = state.visible_columns;
+                let mut cols_changed = false;
+                cols_changed |= ui
                     .checkbox(&mut cols.size, tr(lang, TextKey::ColSize).as_ref())
                     .changed();
-                cols_changed |= columns[0]
+                cols_changed |= ui
                     .checkbox(
                         &mut cols.allocated,
                         tr(lang, TextKey::ColAllocated).as_ref(),
                     )
                     .changed();
-                cols_changed |= columns[0]
+                cols_changed |= ui
                     .checkbox(&mut cols.percent, tr(lang, TextKey::ColPercent).as_ref())
                     .changed();
-                cols_changed |= columns[0]
+                cols_changed |= ui
                     .checkbox(&mut cols.change, tr(lang, TextKey::ColChange).as_ref())
                     .changed();
-
-                cols_changed |= columns[1]
+                cols_changed |= ui
                     .checkbox(&mut cols.files, tr(lang, TextKey::ColFiles).as_ref())
                     .changed();
-                cols_changed |= columns[1]
+                cols_changed |= ui
                     .checkbox(&mut cols.folders, tr(lang, TextKey::ColFolders).as_ref())
                     .changed();
-                cols_changed |= columns[1]
+                cols_changed |= ui
                     .checkbox(&mut cols.modified, tr(lang, TextKey::ColModified).as_ref())
                     .changed();
+                if cols_changed {
+                    action = Some(ToolbarAction::SetVisibleColumns(cols));
+                }
+                ui.separator();
+                if ui
+                    .button(tr(lang, TextKey::ResetColumnWidths).as_ref())
+                    .clicked()
+                {
+                    action = Some(ToolbarAction::ResetColumnWidths);
+                    ui.close_menu();
+                }
             });
-            if cols_changed {
-                action = Some(ToolbarAction::SetVisibleColumns(cols));
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(tr(lang, TextKey::ResetColumnWidths).as_ref())
-                            .size(11.8)
-                            .color(palette.text_secondary),
-                    )
-                    .fill(palette.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(5)),
-                )
-                .clicked()
-            {
-                action = Some(ToolbarAction::ResetColumnWidths);
-                ui.close_menu();
-            }
 
             ui.add_space(2.0);
             ui.separator();

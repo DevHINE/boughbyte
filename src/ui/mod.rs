@@ -1,4 +1,5 @@
 pub mod ai_advisor;
+#[allow(dead_code)]
 pub mod charts;
 pub mod feedback;
 pub mod i18n;
@@ -7,28 +8,24 @@ pub mod text;
 pub mod theme;
 pub mod toolbar;
 pub mod tree_view;
+#[allow(dead_code)]
 pub mod treemap;
 pub mod update_banner;
 
 use crate::ui::ai_advisor::{AiAdvisorAction, AiAdvisorState, AiSubTab};
-use crate::ui::charts::{
-    ChartsAction, show_extensions_tab, show_file_ages_tab, show_top_files_tab,
-};
 use crate::ui::feedback::{FeedbackAction, FeedbackContext, FeedbackModalState};
 use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::status_bar::{CacheStatus, SessionDiff, StatusBarAction, show_status_bar};
 use crate::ui::text::{install_unicode_fallback_fonts, shape_for_display};
 use crate::ui::theme::{
-    Palette, ThemeMode, apply_theme, draw_animated_scan_bar, draw_close_icon, draw_progress_bar,
+    Palette, ThemeMode, apply_theme, draw_animated_scan_bar, draw_progress_bar,
     draw_shield_icon_sized,
 };
 use crate::ui::toolbar::{ToolbarAction, ToolbarState, show_toolbar};
 use crate::ui::tree_view::{
     ColumnWidths, TreeAction, TreeViewState, VisibleColumns, compute_selection_summary,
-    files_group_baseline_key, find_node_by_full_path, find_node_by_rel_path,
-    non_overlapping_selected_nodes, rel_path_segments,
+    files_group_baseline_key, find_node_by_full_path, non_overlapping_selected_nodes,
 };
-use crate::ui::treemap::{TreemapAction, TreemapView};
 use crate::ui::update_banner::{UpdateBannerAction, UpdateBannerState};
 use boughbyte::ai::{
     self, AiSettings, AuditFinding, ChatMessage, ChatRole, PathPrivacyMap, SafetyLevel,
@@ -63,6 +60,7 @@ enum ScanTarget {
     AllDisks,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RightTab {
     #[default]
@@ -71,26 +69,6 @@ pub enum RightTab {
     TopFiles,
     FileAges,
     AiAdvisor,
-}
-
-impl RightTab {
-    pub const ALL: [RightTab; 5] = [
-        RightTab::Treemap,
-        RightTab::Extensions,
-        RightTab::TopFiles,
-        RightTab::FileAges,
-        RightTab::AiAdvisor,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            RightTab::Treemap => "Treemap",
-            RightTab::Extensions => "Extensions",
-            RightTab::TopFiles => "Top 100 Files",
-            RightTab::FileAges => "File Ages",
-            RightTab::AiAdvisor => "AI Advisor",
-        }
-    }
 }
 
 fn default_ui_zoom() -> f32 {
@@ -122,6 +100,7 @@ pub struct AppSettings {
     pub explorer_context_menu: bool,
     pub show_right_panel: bool,
     pub visible_columns: VisibleColumns,
+    pub onboarding_completed: bool,
     pub ai: AiSettings,
 }
 
@@ -136,7 +115,7 @@ impl Default for AppSettings {
             group_files: true,
             split_fraction: 0.56,
             right_panel_width: None,
-            right_tab: RightTab::Treemap,
+            right_tab: RightTab::AiAdvisor,
             sort_column: SortColumn::Allocated,
             sort_dir: SortDir::Desc,
             column_widths: ColumnWidths::default(),
@@ -149,6 +128,7 @@ impl Default for AppSettings {
             explorer_context_menu: true,
             show_right_panel: true,
             visible_columns: VisibleColumns::default(),
+            onboarding_completed: false,
             ai: AiSettings::default(),
         }
     }
@@ -422,7 +402,6 @@ enum AiEvent {
         result: Result<ai::client::AiAuditResult, String>,
     },
     InspectDone {
-        node_id: NodeId,
         result: Result<ai::client::AiInspectResult, String>,
     },
     ChatDone {
@@ -613,9 +592,6 @@ pub struct BoughByteApp {
     animated_counters: AnimatedCounters,
 
     tree_view: TreeViewState,
-    treemap: TreemapView,
-    last_treemap_partial_update: Instant,
-    right_tab: RightTab,
     filter_text: String,
 
     ai_advisor: AiAdvisorState,
@@ -625,6 +601,7 @@ pub struct BoughByteApp {
     context_menu_rx: Option<Receiver<ContextMenuReply>>,
     pending_delete: Option<PendingDeleteModal>,
 
+    show_welcome_modal: bool,
     show_admin_modal: bool,
     admin_modal_remember: bool,
     feedback_modal: FeedbackModalState,
@@ -667,15 +644,17 @@ impl BoughByteApp {
             let _ = sync_explorer_context_menu(true);
         }
 
-        let show_admin_modal =
-            !is_elevated && !settings.always_run_as_admin && !settings.admin_prompt_dismissed;
+        let show_welcome_modal = !settings.onboarding_completed;
+        let show_admin_modal = !show_welcome_modal
+            && !is_elevated
+            && !settings.always_run_as_admin
+            && !settings.admin_prompt_dismissed;
 
         let mut tree_view = TreeViewState::default();
         tree_view.group_files = settings.group_files;
         tree_view.sort_col = settings.sort_column;
         tree_view.sort_dir = settings.sort_dir;
 
-        let initial_right_tab = settings.right_tab;
         let initial_window_size = settings.window_size;
 
         let mut app = Self {
@@ -696,17 +675,13 @@ impl BoughByteApp {
             cached_cache_bytes,
             animated_counters: AnimatedCounters::default(),
             tree_view,
-            treemap: TreemapView::default(),
-            last_treemap_partial_update: Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(Instant::now),
-            right_tab: initial_right_tab,
             filter_text: String::new(),
             ai_advisor: AiAdvisorState::default(),
             ai_rx: None,
             ai_models_rx: None,
             context_menu_rx: None,
             pending_delete: None,
+            show_welcome_modal,
             show_admin_modal,
             admin_modal_remember: false,
             feedback_modal: FeedbackModalState::default(),
@@ -873,12 +848,10 @@ impl BoughByteApp {
             ThemeMode::Dark => "Dark",
             ThemeMode::Light => "Light",
         };
-        let active_tab = match self.right_tab {
-            RightTab::Treemap => "Treemap",
-            RightTab::Extensions => "Extensions",
-            RightTab::TopFiles => "Top 100",
-            RightTab::FileAges => "File Ages",
-            RightTab::AiAdvisor => "AI Advisor",
+        let active_tab = if self.settings.show_right_panel {
+            "AI Advisor"
+        } else {
+            "Tree"
         };
         let win = self
             .last_observed_window_size
@@ -967,9 +940,7 @@ impl BoughByteApp {
         if sorted_by != (self.tree_view.sort_col, self.tree_view.sort_dir) {
             cached_tree.sort_children(self.tree_view.sort_col, self.tree_view.sort_dir);
         }
-        let root_id = cached_tree.root;
         self.tree_view.reset_for_tree(&cached_tree);
-        self.treemap.reset(root_id);
 
         if let Some(ref target_file) = self.pending_select_path.clone()
             && let Some(nid) = cached_tree
@@ -982,9 +953,6 @@ impl BoughByteApp {
                 &self.filter_text,
                 self.settings.display_mode,
             );
-            if let Some(parent_id) = cached_tree.get(nid).and_then(|n| n.parent) {
-                self.treemap.set_root(parent_id);
-            }
             self.pending_select_path = None;
         }
 
@@ -992,7 +960,6 @@ impl BoughByteApp {
         let old = self.tree.replace(cached_tree);
         drop_tree_async(old);
         self.tree_gen = self.tree_gen.wrapping_add(1);
-        self.last_treemap_partial_update = Instant::now();
         self.tree_view.mark_dirty();
     }
 
@@ -1063,9 +1030,7 @@ impl BoughByteApp {
         if !same_root || self.tree.is_none() {
             drop_tree_async(self.tree.take());
             let init_tree = ScanTree::new_virtual_root(&self.drives);
-            let root_id = init_tree.root;
             self.tree_view.reset_for_tree(&init_tree);
-            self.treemap.reset(root_id);
             self.ai_advisor.reset_for_new_target();
             self.tree = Some(init_tree);
             self.tree_gen = self.tree_gen.wrapping_add(1);
@@ -1310,9 +1275,7 @@ impl BoughByteApp {
                     ..Default::default()
                 },
             );
-            let root_id = init_tree.root;
             self.tree_view.reset_for_tree(&init_tree);
-            self.treemap.reset(root_id);
             self.ai_advisor.reset_for_new_target();
             self.tree = Some(init_tree);
             self.tree_gen = self.tree_gen.wrapping_add(1);
@@ -1484,13 +1447,11 @@ impl BoughByteApp {
     }
 
     fn open_ai_advisor_tab(&mut self, sub_tab: AiSubTab) {
-        self.right_tab = RightTab::AiAdvisor;
-        self.settings.right_tab = RightTab::AiAdvisor;
         self.settings.show_right_panel = true;
         self.ai_advisor.sub_tab = sub_tab;
         self.save_settings_now();
         if self.tree.is_none() {
-            self.show_toast("Select a drive or folder to run AI Disk Advisor.", false);
+            self.show_toast("Select a drive or folder to run AI Assistant.", false);
         } else {
             self.ensure_local_audit_fresh();
         }
@@ -1590,20 +1551,26 @@ impl BoughByteApp {
         };
         let privacy = PathPrivacyMap::new(settings.anonymize_username);
 
+        self.open_ai_advisor_tab(AiSubTab::Chat);
+        let user_prompt = if is_rtl {
+            format!("وش هذا العنصر: {} ؟ وهل حذفه آمن؟", item_ctx.path.display())
+        } else {
+            format!("What is {}? Is it safe to delete?", item_ctx.path.display())
+        };
+        self.ai_advisor.chat_messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: user_prompt,
+            model_label: None,
+        });
         self.ai_advisor.last_error = None;
-        self.ai_advisor.inspect_node_id = Some(node_id);
-        self.ai_advisor.busy_label = Some(format!(
-            "Identifying '{}' with {}...",
-            item_ctx.name,
-            settings.provider.short_label()
-        ));
+        self.ai_advisor.busy_label = Some(format!("Identifying '{}'...", item_ctx.name));
 
         let (tx, rx) = mpsc::channel();
         self.ai_rx = Some(rx);
         std::thread::spawn(move || {
             let result =
                 ai::client::run_ai_inspect_item(&settings, &item_ctx, &privacy, &lang_instruction);
-            let _ = tx.send(AiEvent::InspectDone { node_id, result });
+            let _ = tx.send(AiEvent::InspectDone { result });
         });
     }
 
@@ -1747,11 +1714,13 @@ impl BoughByteApp {
                     self.ai_advisor.last_error = Some(err);
                 }
             },
-            AiEvent::InspectDone { node_id, result } => match result {
+            AiEvent::InspectDone { result } => match result {
                 Ok(res) => {
-                    if self.ai_advisor.inspect_node_id == Some(node_id) {
-                        self.ai_advisor.inspect_answer = Some((res.answer, res.model_used));
-                    }
+                    self.ai_advisor.chat_messages.push(ChatMessage {
+                        role: ChatRole::Assistant,
+                        content: res.answer,
+                        model_label: Some(res.model_used),
+                    });
                 }
                 Err(err) => {
                     self.ai_advisor.last_error = Some(err);
@@ -1794,8 +1763,7 @@ impl BoughByteApp {
             tree.sort_children(self.tree_view.sort_col, self.tree_view.sort_dir);
         }
 
-        // Preserve user's expanded folders, selection, and treemap focus across live snapshots
-        // using relative paths so arena NodeId changes never collapse or jump the view.
+        // Preserve user's expanded folders and selection across live snapshots using relative paths.
         let prev_state = self
             .tree
             .as_ref()
@@ -1808,57 +1776,18 @@ impl BoughByteApp {
                             .to_string_lossy()
                             .eq_ignore_ascii_case(&tree.root_path.to_string_lossy()))
             })
-            .map(|prev| {
-                let tree_state = self.tree_view.capture_path_state(prev);
-                let treemap_path = self
-                    .treemap
-                    .root_id
-                    .and_then(|id| rel_path_segments(prev, id));
-                (tree_state, treemap_path)
-            });
+            .map(|prev| self.tree_view.capture_path_state(prev));
 
-        let is_partial = tree.stats.is_partial && !is_final;
-        let should_update_treemap = if is_partial {
-            let now = Instant::now();
-            if is_first_snapshot
-                || now.duration_since(self.last_treemap_partial_update)
-                    >= Duration::from_millis(350)
-            {
-                self.last_treemap_partial_update = now;
-                true
-            } else {
-                false
-            }
-        } else {
-            self.last_treemap_partial_update = Instant::now();
-            true
-        };
-
-        let mut bumped_treemap = false;
-        if let Some((tree_state, treemap_path)) = prev_state {
+        if let Some(tree_state) = prev_state {
             self.tree_view.restore_path_state(&tree, &tree_state);
             if is_first_snapshot {
                 self.tree_view.expanded.insert(tree.root);
             }
-            if should_update_treemap {
-                let next_tm_root = treemap_path
-                    .as_deref()
-                    .and_then(|segs| find_node_by_rel_path(&tree, segs))
-                    .filter(|&id| tree.get(id).is_some_and(|n| n.is_dir))
-                    .unwrap_or(tree.root);
-                self.treemap.root_id = Some(next_tm_root);
-                self.treemap.invalidate();
-                bumped_treemap = true;
-            }
         } else {
-            let root = tree.root;
             self.tree_view.reset_for_tree(&tree);
-            self.treemap.reset(root);
-            bumped_treemap = true;
         }
 
-        // If launched on a single file (e.g. Explorer "Scan with BoughByte"), select & highlight it
-        // as soon as it appears in the tree!
+        // If launched on a single file (e.g. Explorer "Scan with BoughByte"), select & highlight it.
         if let Some(ref target_file) = self.pending_select_path.clone() {
             if let Some(nid) = tree
                 .find_by_path(target_file)
@@ -1870,10 +1799,6 @@ impl BoughByteApp {
                     &self.filter_text,
                     self.settings.display_mode,
                 );
-                if let Some(parent_id) = tree.get(nid).and_then(|n| n.parent) {
-                    self.treemap.set_root(parent_id);
-                    bumped_treemap = true;
-                }
                 self.pending_select_path = None;
             } else if is_final {
                 self.pending_select_path = None;
@@ -1882,9 +1807,7 @@ impl BoughByteApp {
 
         let old = self.tree.replace(tree);
         drop_tree_async(old);
-        if bumped_treemap {
-            self.tree_gen = self.tree_gen.wrapping_add(1);
-        }
+        self.tree_gen = self.tree_gen.wrapping_add(1);
         self.tree_view.mark_dirty();
         self.tree_view.wake_animations();
 
@@ -2295,9 +2218,6 @@ impl BoughByteApp {
                                 .or(parent)
                                 .or(Some(tree.root));
                         }
-                        if self.treemap.root_id == Some(nid) {
-                            self.treemap.set_root(parent.unwrap_or(tree.root));
-                        }
                         removed_count += 1;
                     }
                 }
@@ -2310,7 +2230,6 @@ impl BoughByteApp {
                 self.baseline_user_mutated = true;
                 self.tree_gen = self.tree_gen.wrapping_add(1);
                 self.tree_view.mark_dirty();
-                self.treemap.invalidate();
                 let deleted_paths: Vec<PathBuf> = targets.iter().map(|(_, p)| p.clone()).collect();
                 self.ai_advisor.remove_deleted_paths(&deleted_paths);
                 self.ai_advisor.report_tree_gen = self.tree_gen;
@@ -2480,33 +2399,8 @@ impl BoughByteApp {
                 };
                 self.start_scan_internal(target, None, true);
             }
-            Ok(NativeMenuResult::Custom(BoughByteMenuAction::FocusInTreemap)) => {
-                let mut changed = false;
-                if !self.settings.show_right_panel {
-                    self.settings.show_right_panel = true;
-                    changed = true;
-                }
-                if self.right_tab != RightTab::Treemap {
-                    self.right_tab = RightTab::Treemap;
-                    self.settings.right_tab = RightTab::Treemap;
-                    changed = true;
-                }
-                if changed {
-                    self.save_settings_now();
-                }
-                if let Some(ref tree) = self.tree {
-                    let focus_id = if reply.is_dir {
-                        reply.node_id
-                    } else {
-                        tree.get(reply.node_id)
-                            .and_then(|n| n.parent)
-                            .unwrap_or(tree.root)
-                    };
-                    self.treemap.set_root(focus_id);
-                }
-            }
+            Ok(NativeMenuResult::Custom(BoughByteMenuAction::FocusInTreemap)) => {}
             Ok(NativeMenuResult::Custom(BoughByteMenuAction::AskAi)) => {
-                self.open_ai_advisor_tab(AiSubTab::Inspect);
                 self.tree_view.selected = Some(reply.node_id);
                 self.tree_view.selected_nodes.clear();
                 self.tree_view.selected_nodes.insert(reply.node_id);
@@ -2886,6 +2780,255 @@ impl BoughByteApp {
             self.start_scan(p);
         } else if do_browse {
             self.browse_and_scan();
+        }
+    }
+
+    fn render_welcome_setup_modal(
+        &mut self,
+        ctx: &egui::Context,
+        logo_tex: &egui::TextureHandle,
+        palette: &Palette,
+    ) {
+        if !self.show_welcome_modal {
+            return;
+        }
+
+        let lang = self.settings.language;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("welcome_modal_scrim"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let alpha = if palette.mode == ThemeMode::Dark {
+                    165
+                } else {
+                    90
+                };
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(alpha),
+                );
+            });
+
+        let mut finish = false;
+        let mut selected_lang: Option<AppLanguage> = None;
+        let mut selected_theme: Option<ThemeMode> = None;
+        let mut always_admin = self.settings.always_run_as_admin;
+
+        let modal_w = (screen.width() - 48.0).clamp(340.0, 470.0);
+
+        egui::Area::new(egui::Id::new("welcome_setup_modal"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, palette.border_strong))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if palette.mode == ThemeMode::Dark {
+                            185
+                        } else {
+                            70
+                        }),
+                    })
+                    .inner_margin(Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+
+                        // Header with Logo + Title
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::hover());
+                            ui.painter().image(
+                                logo_tex.id(),
+                                icon_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new(tr(lang, TextKey::WelcomeTitle).as_ref())
+                                        .strong()
+                                        .size(17.0)
+                                        .color(palette.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(tr(lang, TextKey::WelcomeSubtitle).as_ref())
+                                        .size(11.8)
+                                        .color(palette.text_secondary),
+                                );
+                            });
+                        });
+
+                        ui.add_space(16.0);
+
+                        // 1. Language Picker (10 Languages, Default English)
+                        ui.label(
+                            RichText::new(tr(lang, TextKey::WelcomeChooseLang).as_ref())
+                                .strong()
+                                .size(12.2)
+                                .color(palette.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for l in AppLanguage::ALL {
+                                let active = l == lang;
+                                let lbl = shape_for_display(l.native_name());
+                                let btn = egui::Button::new(
+                                    RichText::new(lbl.as_ref()).size(12.0).color(if active {
+                                        palette.accent_btn_fg
+                                    } else {
+                                        palette.text_primary
+                                    }),
+                                )
+                                .fill(if active {
+                                    palette.accent_btn_bg
+                                } else {
+                                    palette.bg_panel
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active {
+                                        palette.accent
+                                    } else {
+                                        palette.border_subtle
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(74.0, 28.0));
+                                if ui.add(btn).clicked() {
+                                    selected_lang = Some(l);
+                                }
+                            }
+                        });
+
+                        ui.add_space(14.0);
+
+                        // 2. Theme Picker (Dark / Light)
+                        ui.label(
+                            RichText::new(tr(lang, TextKey::WelcomeChooseTheme).as_ref())
+                                .strong()
+                                .size(12.2)
+                                .color(palette.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for (mode, key) in [
+                                (ThemeMode::Dark, TextKey::Dark),
+                                (ThemeMode::Light, TextKey::Light),
+                            ] {
+                                let active = self.settings.theme == mode;
+                                let btn = egui::Button::new(
+                                    RichText::new(tr(lang, key).as_ref())
+                                        .strong()
+                                        .size(12.2)
+                                        .color(if active {
+                                            palette.accent
+                                        } else {
+                                            palette.text_secondary
+                                        }),
+                                )
+                                .fill(if active {
+                                    palette.accent_soft
+                                } else {
+                                    palette.bg_panel
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active {
+                                        palette.accent
+                                    } else {
+                                        palette.border_subtle
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(110.0, 30.0));
+                                if ui.add(btn).clicked() {
+                                    selected_theme = Some(mode);
+                                }
+                            }
+                        });
+
+                        // 3. Optional Admin Speed Checkbox
+                        if !self.is_elevated {
+                            ui.add_space(12.0);
+                            Frame::NONE
+                                .fill(palette.bg_panel)
+                                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.checkbox(
+                                        &mut always_admin,
+                                        RichText::new(tr(lang, TextKey::AlwaysRunAsAdmin).as_ref())
+                                            .size(12.0)
+                                            .color(palette.text_primary),
+                                    );
+                                });
+                        }
+
+                        ui.add_space(18.0);
+
+                        // Primary Start Button
+                        let start_btn = egui::Button::new(
+                            RichText::new(tr(lang, TextKey::WelcomeStartBtn).as_ref())
+                                .strong()
+                                .size(13.2)
+                                .color(palette.accent_btn_fg),
+                        )
+                        .fill(palette.accent_btn_bg)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(ui.available_width(), 36.0));
+                        if ui.add(start_btn).clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            finish = true;
+                        }
+                    });
+            });
+
+        if let Some(l) = selected_lang
+            && self.settings.language != l
+        {
+            self.settings.language = l;
+            self.save_settings_now();
+            if self.tree.is_some() && self.active_scan.is_none() {
+                self.run_local_audit_now();
+            }
+        }
+        if let Some(mode) = selected_theme
+            && self.settings.theme != mode
+        {
+            self.settings.theme = mode;
+            scanner::set_native_menu_dark_mode(mode == ThemeMode::Dark);
+            self.theme_applied = None;
+            self.save_settings_now();
+        }
+        if always_admin != self.settings.always_run_as_admin {
+            self.settings.always_run_as_admin = always_admin;
+            self.save_settings_now();
+        }
+        if finish {
+            self.settings.onboarding_completed = true;
+            self.settings.admin_prompt_dismissed = true;
+            self.show_welcome_modal = false;
+            self.show_admin_modal = false;
+            self.save_settings_now();
+            if self.settings.always_run_as_admin && !self.is_elevated {
+                self.relaunch_as_admin();
+            }
         }
     }
 
@@ -3331,8 +3474,11 @@ impl eframe::App for BoughByteApp {
             .clone();
 
         // Global keyboard shortcuts: Ctrl+F focuses filter, F5 refreshes scan, Ctrl+/-/0 & Ctrl+Wheel zoom
-        let modal_open =
-            self.show_admin_modal || self.feedback_modal.open || self.pending_delete.is_some();
+        let modal_open = self.show_welcome_modal
+            || self.show_admin_modal
+            || self.feedback_modal.open
+            || self.ai_advisor.models_modal_open
+            || self.pending_delete.is_some();
         let focus_filter =
             !modal_open && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
         let trigger_refresh = !modal_open && ctx.input(|i| i.key_pressed(egui::Key::F5));
@@ -3483,7 +3629,6 @@ impl eframe::App for BoughByteApp {
                     size_unit: self.settings.unit,
                     group_files: self.tree_view.group_files,
                     show_right_panel: self.settings.show_right_panel,
-                    right_tab: self.right_tab,
                     visible_columns: self.settings.visible_columns,
                     ui_zoom: self.settings.ui_zoom,
                     enable_scan_cache: self.settings.enable_scan_cache,
@@ -3532,15 +3677,12 @@ impl eframe::App for BoughByteApp {
             ToolbarAction::SetShowRightPanel(show) => {
                 self.settings.show_right_panel = show;
                 self.save_settings_now();
-            }
-            ToolbarAction::SelectRightTab(tab) => {
-                self.right_tab = tab;
-                self.settings.right_tab = tab;
-                self.settings.show_right_panel = true;
-                self.save_settings_now();
-                if tab == RightTab::AiAdvisor {
+                if show {
                     self.ensure_local_audit_fresh();
                 }
+            }
+            ToolbarAction::OpenAiModelsModal => {
+                self.ai_advisor.models_modal_open = true;
             }
             ToolbarAction::SetVisibleColumns(cols) => {
                 self.settings.visible_columns = cols;
@@ -3581,7 +3723,6 @@ impl eframe::App for BoughByteApp {
                     scanner::set_native_menu_dark_mode(mode == ThemeMode::Dark);
                     self.save_settings_now();
                     self.theme_applied = None;
-                    self.treemap.invalidate();
                 }
             }
             ToolbarAction::SetLanguage(lang) => {
@@ -3634,11 +3775,11 @@ impl eframe::App for BoughByteApp {
             ToolbarAction::ExportCsv => self.export_tree(false),
             ToolbarAction::ExportJson => self.export_tree(true),
             ToolbarAction::OpenAiAdvisor => {
-                if self.settings.show_right_panel && self.right_tab == RightTab::AiAdvisor {
-                    self.ai_advisor.sub_tab = AiSubTab::Audit;
+                let next = !self.settings.show_right_panel;
+                self.settings.show_right_panel = next;
+                self.save_settings_now();
+                if next {
                     self.ensure_local_audit_fresh();
-                } else {
-                    self.open_ai_advisor_tab(AiSubTab::Audit);
                 }
             }
             ToolbarAction::OpenFeedback => self.feedback_modal.open_fresh(),
@@ -3713,16 +3854,13 @@ impl eframe::App for BoughByteApp {
             }
         }
 
-        // Main Central Area: Empty Dashboard OR Full-Width Tree OR Resizable Split View
+        // Main Central Area: Empty Dashboard OR Full-Width Tree OR Split View (Tree | AI Assistant)
         let mut tree_action = TreeAction::None;
-        let mut treemap_action = TreemapAction::None;
-        let mut charts_action = ChartsAction::None;
         let mut ai_advisor_action = AiAdvisorAction::None;
         let mut hide_right_panel_clicked = false;
-        let mut right_tab_clicked: Option<RightTab> = None;
         let mut splitter_changed = false;
 
-        if self.settings.show_right_panel && self.right_tab == RightTab::AiAdvisor {
+        if self.settings.show_right_panel {
             self.ensure_local_audit_fresh();
         }
 
@@ -3893,7 +4031,7 @@ impl eframe::App for BoughByteApp {
                     );
                 }
 
-                // Right Pane: Tab Bar (with Close button) + Active View
+                // Right Pane: Focused, Minimalist AI Assistant (Cleanup + Chat + Close)
                 let mut right_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(right_rect)
@@ -3901,255 +4039,41 @@ impl eframe::App for BoughByteApp {
                 );
                 right_ui.spacing_mut().item_spacing.y = 0.0;
 
-                Frame::NONE
-                    .fill(palette.bg_header)
-                    .inner_margin(Margin::symmetric(8, 0))
-                    .show(&mut right_ui, |ui| {
-                        let tab_avail_w = ui.available_width().max(1.0);
-                        let (bar_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(tab_avail_w, 28.0), Sense::hover());
-                        let close_w = 24.0;
-                        let tab_gap = 6.0;
-                        let tabs_w = (tab_avail_w - close_w - tab_gap).max(40.0);
-                        let tabs_rect =
-                            Rect::from_min_size(bar_rect.min, Vec2::new(tabs_w, bar_rect.height()));
-                        let close_area_rect = Rect::from_min_size(
-                            Pos2::new(bar_rect.right() - close_w, bar_rect.top()),
-                            Vec2::new(close_w, bar_rect.height()),
-                        );
-
-                        let compact_tabs = tabs_w < 415.0;
-                        let mut tabs_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(tabs_rect)
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        tabs_ui.set_clip_rect(tabs_rect.intersect(ui.clip_rect()));
-                        tabs_ui.spacing_mut().item_spacing.x = 2.0;
-
-                        let tab_widths = if compact_tabs {
-                            let base = [58.0_f32, 66.0, 56.0, 42.0, 62.0];
-                            let sum: f32 = base.iter().sum::<f32>() + 8.0;
-                            let scale = (tabs_w / sum).min(1.0);
-                            base.map(|w| (w * scale).max(34.0))
-                        } else {
-                            [68.0, 78.0, 92.0, 68.0, 82.0]
-                        };
-
-                        for (idx, tab) in RightTab::ALL.iter().copied().enumerate() {
-                            let active = tab == self.right_tab;
-                            let lang = self.settings.language;
-                            let label = if compact_tabs {
-                                match tab {
-                                    RightTab::Treemap => tr(lang, TextKey::TabTreemap),
-                                    RightTab::Extensions => tr(lang, TextKey::TabExtensions),
-                                    RightTab::TopFiles => tr(lang, TextKey::TabTopShort),
-                                    RightTab::FileAges => tr(lang, TextKey::TabAgesShort),
-                                    RightTab::AiAdvisor => tr(lang, TextKey::AiShort),
-                                }
-                            } else {
-                                match tab {
-                                    RightTab::Treemap => tr(lang, TextKey::TabTreemap),
-                                    RightTab::Extensions => tr(lang, TextKey::TabExtensions),
-                                    RightTab::TopFiles => tr(lang, TextKey::TabTopFiles),
-                                    RightTab::FileAges => tr(lang, TextKey::TabFileAges),
-                                    RightTab::AiAdvisor => tr(lang, TextKey::TabAiAdvisor),
-                                }
-                            };
-                            let (t_rect, t_resp) = tabs_ui.allocate_exact_size(
-                                Vec2::new(tab_widths[idx], 28.0),
-                                Sense::click(),
-                            );
-                            if active {
-                                tabs_ui.painter().rect_filled(
-                                    t_rect,
-                                    CornerRadius::ZERO,
-                                    palette.bg_panel,
-                                );
-                                tabs_ui.painter().rect_filled(
-                                    Rect::from_min_max(
-                                        Pos2::new(t_rect.left(), t_rect.bottom() - 2.0),
-                                        t_rect.max,
-                                    ),
-                                    CornerRadius::ZERO,
-                                    palette.accent,
-                                );
-                            } else if t_resp.hovered() {
-                                tabs_ui.painter().rect_filled(
-                                    t_rect,
-                                    CornerRadius::ZERO,
-                                    palette.bg_row_hover,
-                                );
-                            }
-                            tabs_ui.painter().with_clip_rect(t_rect).text(
-                                t_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                label.as_ref(),
-                                egui::FontId::proportional(if compact_tabs { 11.2 } else { 11.8 }),
-                                if active {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                },
-                            );
-                            if t_resp.on_hover_text(tab.label()).clicked() {
-                                right_tab_clicked = Some(tab);
-                            }
-                        }
-
-                        // Far-right crisp Close (`×`) button in strictly disjoint rect
-                        let mut close_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(close_area_rect)
-                                .layout(Layout::right_to_left(Align::Center)),
-                        );
-                        close_ui.set_clip_rect(close_area_rect.intersect(ui.clip_rect()));
-                        let (close_rect, close_resp) =
-                            close_ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-                        if close_resp.hovered() {
-                            close_ui.painter().rect_filled(
-                                close_rect,
-                                CornerRadius::same(5),
-                                palette.bg_row_hover,
-                            );
-                        }
-                        draw_close_icon(
-                            close_ui.painter(),
-                            close_rect.center(),
-                            4.0,
-                            if close_resp.hovered() {
-                                palette.text_primary
-                            } else {
-                                palette.text_muted
-                            },
-                        );
-                        if close_resp
-                            .on_hover_text("Hide Analysis Panel (re-open from View menu)")
-                            .clicked()
-                        {
-                            hide_right_panel_clicked = true;
-                        }
-                    });
-
-                let (tab_line, _) = right_ui.allocate_exact_size(
-                    Vec2::new(right_ui.available_width(), 1.0),
-                    Sense::hover(),
-                );
-                right_ui
-                    .painter()
-                    .rect_filled(tab_line, CornerRadius::ZERO, palette.border_subtle);
-
                 if let Some(ref tree) = self.tree {
-                    let charts_partial = tree.stats.is_partial || is_scanning;
-                    match self.right_tab {
-                        RightTab::Treemap => {
-                            treemap_action = self.treemap.show(
-                                &mut right_ui,
-                                tree,
-                                self.tree_gen,
-                                self.tree_view.selected,
-                                &palette,
-                                self.settings.display_mode,
-                                self.settings.unit,
-                            );
-                        }
-                        RightTab::Extensions => {
-                            show_extensions_tab(
-                                &mut right_ui,
-                                &tree.analytics,
-                                charts_partial,
-                                &palette,
-                                self.settings.language,
-                                self.settings.display_mode,
-                                self.settings.unit,
-                            );
-                        }
-                        RightTab::TopFiles => {
-                            charts_action = show_top_files_tab(
-                                &mut right_ui,
-                                &tree.analytics,
-                                charts_partial,
-                                &palette,
-                                self.settings.language,
-                                self.settings.unit,
-                            );
-                        }
-                        RightTab::FileAges => {
-                            show_file_ages_tab(
-                                &mut right_ui,
-                                &tree.analytics,
-                                charts_partial,
-                                &palette,
-                                self.settings.language,
-                                self.settings.display_mode,
-                                self.settings.unit,
-                            );
-                        }
-                        RightTab::AiAdvisor => {
-                            let selected_ctx = self.tree_view.selected.and_then(|nid| {
-                                ai::analyzer::build_item_inspect_context(
-                                    tree,
-                                    nid,
-                                    self.settings.ai.unused_days_threshold,
-                                    self.settings.language.is_rtl(),
-                                )
-                            });
-                            ai_advisor_action = self.ai_advisor.show(
-                                &mut right_ui,
-                                &palette,
-                                self.settings.language,
-                                &mut self.settings.ai,
-                                self.settings.unit,
-                                selected_ctx.as_ref(),
-                                true,
-                                charts_partial,
-                                anim_time,
-                            );
-                        }
-                    }
+                    let scan_busy = tree.stats.is_partial || is_scanning;
+                    let selected_ctx = self.tree_view.selected.and_then(|nid| {
+                        ai::analyzer::build_item_inspect_context(
+                            tree,
+                            nid,
+                            self.settings.ai.unused_days_threshold,
+                            self.settings.language.is_rtl(),
+                        )
+                    });
+                    ai_advisor_action = self.ai_advisor.show(
+                        &mut right_ui,
+                        &palette,
+                        self.settings.language,
+                        self.settings.unit,
+                        selected_ctx.as_ref(),
+                        true,
+                        scan_busy,
+                        anim_time,
+                        &mut hide_right_panel_clicked,
+                    );
                 }
             });
 
         if splitter_changed {
             self.mark_settings_dirty();
         }
-        if let Some(tab) = right_tab_clicked
-            && self.right_tab != tab
-        {
-            self.right_tab = tab;
-            self.settings.right_tab = tab;
-            self.save_settings_now();
-            if tab == RightTab::AiAdvisor {
-                self.ensure_local_audit_fresh();
-            }
-        }
         if hide_right_panel_clicked {
             self.settings.show_right_panel = false;
             self.save_settings_now();
         }
 
-        // Dispatch Tree / Treemap / Charts Actions
+        // Dispatch Tree Actions
         match tree_action {
-            TreeAction::None => {}
-            TreeAction::Select(id) => {
-                if let Some(ref tree) = self.tree
-                    && let Some(node) = tree.get(id)
-                {
-                    if node.is_dir {
-                        self.treemap.set_root(id);
-                    } else if let Some(pid) = node.parent {
-                        self.treemap.set_root(pid);
-                    }
-                }
-            }
-            TreeAction::DrillDownTreemap(id) => {
-                self.treemap.set_root(id);
-                if self.right_tab != RightTab::Treemap {
-                    self.right_tab = RightTab::Treemap;
-                    self.settings.right_tab = RightTab::Treemap;
-                    self.save_settings_now();
-                }
-            }
+            TreeAction::None | TreeAction::Select(_) | TreeAction::DrillDownTreemap(_) => {}
             TreeAction::OpenInExplorer(id) => self.open_node_in_explorer(id),
             TreeAction::ShowNativeContextMenu(id) => self.open_native_context_menu(id),
             TreeAction::NativeContextMenuMulti(ids) => self.open_native_context_menu_multi(&ids),
@@ -4179,57 +4103,21 @@ impl eframe::App for BoughByteApp {
             }
         }
 
-        match treemap_action {
-            TreemapAction::None => {}
-            TreemapAction::Select(id) => {
-                if let Some(ref tree) = self.tree {
-                    self.tree_view.reveal_and_select(
-                        tree,
-                        id,
-                        &self.filter_text,
-                        self.settings.display_mode,
-                    );
-                }
-            }
-            TreemapAction::DrillDown(id) => {
-                if let Some(ref tree) = self.tree {
-                    self.tree_view.expanded.insert(id);
-                    self.tree_view.reveal_and_select(
-                        tree,
-                        id,
-                        &self.filter_text,
-                        self.settings.display_mode,
-                    );
-                }
-            }
-            TreemapAction::OpenInExplorer(id) => self.open_node_in_explorer(id),
-            TreemapAction::ShowNativeContextMenu(id) => self.open_native_context_menu(id),
-        }
-
-        match charts_action {
-            ChartsAction::None => {}
-            ChartsAction::RevealInTree(id) => {
-                if let Some(ref tree) = self.tree {
-                    self.tree_view.reveal_and_select(
-                        tree,
-                        id,
-                        &self.filter_text,
-                        self.settings.display_mode,
-                    );
-                }
-            }
-            ChartsAction::OpenInExplorer(id) => self.open_node_in_explorer(id),
-            ChartsAction::ShowNativeContextMenu(id) => self.open_native_context_menu(id),
+        // Optional AI Models modal (opened ONLY from View -> AI Models...)
+        let models_modal_action = self.ai_advisor.show_models_modal(
+            ctx,
+            &palette,
+            self.settings.language,
+            &mut self.settings.ai,
+        );
+        if matches!(ai_advisor_action, AiAdvisorAction::None) {
+            ai_advisor_action = models_modal_action;
         }
 
         match ai_advisor_action {
             AiAdvisorAction::None => {}
-            AiAdvisorAction::RunLocalAudit => {
-                self.run_local_audit_now();
-                self.show_toast("Smart Local Audit refreshed.", false);
-            }
             AiAdvisorAction::RunDeepAiAudit => self.start_ai_deep_audit(),
-            AiAdvisorAction::InspectSelectedWithAi(nid) => self.start_ai_inspect_item(nid),
+            AiAdvisorAction::AskAboutItem(nid) => self.start_ai_inspect_item(nid),
             AiAdvisorAction::SendChat(q) => self.start_ai_chat(q),
             AiAdvisorAction::ClearChat => {
                 self.ai_advisor.chat_messages.clear();
@@ -4259,7 +4147,8 @@ impl eframe::App for BoughByteApp {
             }
         }
 
-        // Overlays: Startup Admin Modal, Delete Confirmation Modal, Feedback Modal & Toast
+        // Overlays: First-Run Welcome Setup, Admin Modal, Delete Confirmation, Feedback & Toast
+        self.render_welcome_setup_modal(ctx, &logo_tex, &palette);
         self.render_admin_startup_modal(ctx, &palette);
         self.render_delete_confirmation_modal(ctx, &palette);
         let feedback_ctx = self.build_feedback_context();
@@ -4469,7 +4358,7 @@ mod tests {
         assert_eq!(def.visible_columns, VisibleColumns::default());
         assert_eq!(def.column_widths, ColumnWidths::default());
         assert_eq!(def.right_panel_width, None);
-        assert_eq!(def.right_tab, RightTab::Treemap);
+        assert_eq!(def.right_tab, RightTab::AiAdvisor);
         assert_eq!(def.sort_column, SortColumn::Allocated);
         assert_eq!(def.sort_dir, SortDir::Desc);
         assert_eq!(def.window_size, None);
@@ -4495,7 +4384,7 @@ mod tests {
         assert!(upgraded.visible_columns.modified);
         assert_eq!(upgraded.column_widths, ColumnWidths::default());
         assert_eq!(upgraded.right_panel_width, None);
-        assert_eq!(upgraded.right_tab, RightTab::Treemap);
+        assert_eq!(upgraded.right_tab, RightTab::AiAdvisor);
         assert_eq!(upgraded.sort_column, SortColumn::Allocated);
         assert_eq!(upgraded.sort_dir, SortDir::Desc);
         assert_eq!(upgraded.window_size, None);

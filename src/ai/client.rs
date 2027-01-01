@@ -558,7 +558,7 @@ pub fn run_ai_inspect_item(
     })
 }
 
-/// Interactive disk-grounded chat with full dependency & installed-app awareness.
+/// Interactive disk-grounded chat with crisp, direct, practical answers (no fluff!).
 pub fn run_ai_chat(
     settings: &AiSettings,
     dossier: &str,
@@ -568,10 +568,12 @@ pub fn run_ai_chat(
     language_instruction: &str,
 ) -> Result<AiChatResult, String> {
     let system_prompt = format!(
-        "You are BoughByte AI, an intelligent Windows storage, software-dependency, gaming, and driver advisor embedded inside BoughByte.\n\
-         Use the real Windows disk & Registry snapshot below to answer specifically using ACTUAL paths, sizes, games, installed apps, linked folders, and ages.\n\
-         Always warn about linked dependencies (e.g. game saves, launcher uninstalls, anti-cheat, active DriverStore) before recommending deletion.\n\
-         Keep replies concise and readable with short bullets (avoid wide markdown tables).\n\
+        "You are BoughByte AI, a sharp, practical Windows storage, games, apps, and drivers assistant.\n\
+         Answer directly using the ACTUAL paths, sizes, games, installed apps, and ages from the snapshot below.\n\
+         RULES:\n\
+         - Be direct and concise — NO generic intro/outro filler, NO markdown tables.\n\
+         - Use clean bullet points: exact item/path + size + what it is + SAFE or NOT SAFE to delete.\n\
+         - Always mention if an item is linked to another app, game launcher, save folder, anti-cheat, or active driver.\n\
          {language_instruction}\n\n\
          {dossier}"
     );

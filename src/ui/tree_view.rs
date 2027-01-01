@@ -202,6 +202,7 @@ pub struct SelectionSummary {
     pub size: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum TreeAction {
     None,

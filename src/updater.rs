@@ -476,7 +476,13 @@ pub fn download_and_apply_update(
         return Err(err);
     }
 
-    if let Err(err) = Command::new(&current_exe).spawn() {
+    let mut cmd = Command::new(&current_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if let Err(err) = cmd.spawn() {
         return Err(format!(
             "Update installed, but failed to relaunch '{}': {err}",
             current_exe.display()
