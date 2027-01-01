@@ -10,6 +10,7 @@ pub enum BoughByteMenuAction {
     FocusInTreemap,
     AskAi,
     CopyFullPath,
+    Delete,
 }
 
 /// Outcome of displaying the native Windows Explorer shell context menu.
@@ -128,8 +129,8 @@ mod imp {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
-        IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SEE_MASK_UNICODE, SHBindToParent,
-        SHParseDisplayName,
+        GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SEE_MASK_UNICODE,
+        SHBindToParent, SHParseDisplayName,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -552,6 +553,25 @@ mod imp {
         _pidl_guards: Vec<PidlGuard>,
     }
 
+    fn is_shell_delete_verb(context_menu: &IContextMenu, offset: usize) -> bool {
+        let mut buf = [0u16; 64];
+        let res = unsafe {
+            context_menu.GetCommandString(
+                offset,
+                GCS_VERBW,
+                None,
+                windows::core::PSTR(buf.as_mut_ptr().cast::<u8>()),
+                buf.len() as u32,
+            )
+        };
+        if res.is_err() {
+            return false;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let verb = String::from_utf16_lossy(&buf[..end]);
+        verb.eq_ignore_ascii_case("delete")
+    }
+
     fn current_process_foreground_hwnd() -> HWND {
         let fg = unsafe { GetForegroundWindow() };
         if fg.is_invalid() {
@@ -792,6 +812,10 @@ mod imp {
                 CMD_COPY_FULL_PATH => Ok(MultiMenuResult::CopyAllPaths),
                 id if (CMD_ID_FIRST..=CMD_ID_LAST).contains(&id) => {
                     let offset = (id - CMD_ID_FIRST) as usize;
+                    // Route Windows Shell "Delete" through BoughByte's gentle non-freezing in-app deleter!
+                    if is_shell_delete_verb(&populated.context_menu, offset) {
+                        return Ok(MultiMenuResult::DeleteAllToRecycleBin);
+                    }
                     let parent_dir_w = if parent_dir.as_os_str().is_empty() {
                         None
                     } else {
@@ -960,6 +984,10 @@ mod imp {
             CMD_COPY_FULL_PATH => Ok(NativeMenuResult::Custom(BoughByteMenuAction::CopyFullPath)),
             id if (CMD_ID_FIRST..=CMD_ID_LAST).contains(&id) => {
                 let offset = (id - CMD_ID_FIRST) as usize;
+                // Route Windows Shell "Delete" through BoughByte's gentle non-freezing in-app deleter!
+                if is_shell_delete_verb(&populated.context_menu, offset) {
+                    return Ok(NativeMenuResult::Custom(BoughByteMenuAction::Delete));
+                }
                 let parent_dir_w = path.parent().and_then(|p| {
                     if p.as_os_str().is_empty() {
                         None

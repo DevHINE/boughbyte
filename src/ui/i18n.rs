@@ -297,6 +297,21 @@ pub enum TextKey {
     WelcomeChooseTheme,
     WelcomeStartBtn,
     AiSelectedBar,
+
+    // Gentle In-App Deletion & Windows-Style Permission Prompts
+    DeleteProgressTitle,
+    DeletePausedTitle,
+    DeletePause,
+    DeleteResume,
+    DeletePromptPermTitle,
+    DeletePromptPermBody,
+    DeletePromptInUseTitle,
+    DeletePromptInUseBody,
+    DeletePromptErrorTitle,
+    DeleteAllow,
+    DeleteSkip,
+    DeleteDoForAll,
+    DeleteWaitingAdmin,
 }
 
 /// Returns the raw localized string (unshaped) for `lang` and `key`.
@@ -487,6 +502,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (En, WelcomeChooseTheme) => "Appearance",
         (En, WelcomeStartBtn) => "Start Using BoughByte",
         (En, AiSelectedBar) => "Ask AI about:",
+        (En, DeleteProgressTitle) => "Deleting gently...",
+        (En, DeletePausedTitle) => "Deletion paused",
+        (En, DeletePause) => "Pause",
+        (En, DeleteResume) => "Resume",
+        (En, DeletePromptPermTitle) => "Permission Required",
+        (En, DeletePromptPermBody) => {
+            "You need permission to delete this item. Click Allow to unlock permissions and continue."
+        }
+        (En, DeletePromptInUseTitle) => "File In Use",
+        (En, DeletePromptInUseBody) => {
+            "This item is open in another program. Close it and click Retry, or skip it."
+        }
+        (En, DeletePromptErrorTitle) => "Could Not Delete Item",
+        (En, DeleteAllow) => "Allow",
+        (En, DeleteSkip) => "Skip",
+        (En, DeleteDoForAll) => "Do this for all current items (Allow all)",
+        (En, DeleteWaitingAdmin) => "Waiting for Windows permission...",
 
         // ── ARABIC (العربية) ──
         (Ar, AllDisks) => "كل الأقراص",
@@ -665,6 +697,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ar, WelcomeChooseTheme) => "المظهر",
         (Ar, WelcomeStartBtn) => "ابدأ الآن",
         (Ar, AiSelectedBar) => "اسأل AI عن:",
+        (Ar, DeleteProgressTitle) => "جاري الحذف بهدوء...",
+        (Ar, DeletePausedTitle) => "الحذف متوقف مؤقتاً",
+        (Ar, DeletePause) => "إيقاف مؤقت",
+        (Ar, DeleteResume) => "استئناف",
+        (Ar, DeletePromptPermTitle) => "مطلوب صلاحية للحذف",
+        (Ar, DeletePromptPermBody) => {
+            "تحتاج إلى صلاحية لحذف هذا العنصر. اضغط سماح لمنح الصلاحية والمتابعة."
+        }
+        (Ar, DeletePromptInUseTitle) => "الملف قيد الاستخدام",
+        (Ar, DeletePromptInUseBody) => {
+            "هذا العنصر مفتوح في برنامج آخر. أغلقه واضغط إعادة المحاولة، أو تخطّه."
+        }
+        (Ar, DeletePromptErrorTitle) => "تعذّر حذف العنصر",
+        (Ar, DeleteAllow) => "سماح",
+        (Ar, DeleteSkip) => "تخطي",
+        (Ar, DeleteDoForAll) => "تطبيق على الكل (سماح للكل)",
+        (Ar, DeleteWaitingAdmin) => "بانتظار موافقة ويندوز...",
 
         // ── SPANISH (Español) ──
         (Es, AllDisks) => "Todos",
@@ -849,6 +898,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Es, WelcomeChooseTheme) => "Apariencia",
         (Es, WelcomeStartBtn) => "Empezar",
         (Es, AiSelectedBar) => "Preguntar sobre:",
+        (Es, DeleteProgressTitle) => "Eliminando suavemente...",
+        (Es, DeletePausedTitle) => "Eliminación pausada",
+        (Es, DeletePause) => "Pausar",
+        (Es, DeleteResume) => "Reanudar",
+        (Es, DeletePromptPermTitle) => "Permiso necesario",
+        (Es, DeletePromptPermBody) => {
+            "Necesitas permiso para eliminar este elemento. Pulsa Permitir para continuar."
+        }
+        (Es, DeletePromptInUseTitle) => "Archivo en uso",
+        (Es, DeletePromptInUseBody) => {
+            "Este elemento está abierto en otro programa. Ciérralo y reintenta, u omítelo."
+        }
+        (Es, DeletePromptErrorTitle) => "No se pudo eliminar",
+        (Es, DeleteAllow) => "Permitir",
+        (Es, DeleteSkip) => "Omitir",
+        (Es, DeleteDoForAll) => "Hacer esto para todos los elementos",
+        (Es, DeleteWaitingAdmin) => "Esperando permiso de Windows...",
 
         // ── FRENCH (Français) ──
         (Fr, AllDisks) => "Tous disques",
@@ -1027,6 +1093,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Fr, WelcomeChooseTheme) => "Apparence",
         (Fr, WelcomeStartBtn) => "Commencer",
         (Fr, AiSelectedBar) => "Question sur :",
+        (Fr, DeleteProgressTitle) => "Suppression en douceur...",
+        (Fr, DeletePausedTitle) => "Suppression en pause",
+        (Fr, DeletePause) => "Pause",
+        (Fr, DeleteResume) => "Reprendre",
+        (Fr, DeletePromptPermTitle) => "Autorisation requise",
+        (Fr, DeletePromptPermBody) => {
+            "Vous avez besoin d'une autorisation pour supprimer cet élément. Cliquez sur Autoriser."
+        }
+        (Fr, DeletePromptInUseTitle) => "Fichier en cours d'utilisation",
+        (Fr, DeletePromptInUseBody) => {
+            "Cet élément est ouvert dans un autre programme. Fermez-le puis réessayez, ou ignorez."
+        }
+        (Fr, DeletePromptErrorTitle) => "Impossible de supprimer",
+        (Fr, DeleteAllow) => "Autoriser",
+        (Fr, DeleteSkip) => "Ignorer",
+        (Fr, DeleteDoForAll) => "Appliquer à tous les éléments",
+        (Fr, DeleteWaitingAdmin) => "En attente de l'autorisation Windows...",
 
         // ── GERMAN (Deutsch) ──
         (De, AllDisks) => "Alle Laufw.",
@@ -1205,6 +1288,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (De, WelcomeChooseTheme) => "Design",
         (De, WelcomeStartBtn) => "Jetzt starten",
         (De, AiSelectedBar) => "KI fragen zu:",
+        (De, DeleteProgressTitle) => "Wird schonend gelöscht...",
+        (De, DeletePausedTitle) => "Löschvorgang pausiert",
+        (De, DeletePause) => "Pause",
+        (De, DeleteResume) => "Fortsetzen",
+        (De, DeletePromptPermTitle) => "Berechtigung erforderlich",
+        (De, DeletePromptPermBody) => {
+            "Sie benötigen Berechtigungen zum Löschen. Klicken Sie auf Zulassen zum Fortfahren."
+        }
+        (De, DeletePromptInUseTitle) => "Datei wird verwendet",
+        (De, DeletePromptInUseBody) => {
+            "Dieses Element ist in einem anderen Programm geöffnet. Schließen Sie es oder überspringen Sie."
+        }
+        (De, DeletePromptErrorTitle) => "Löschen fehlgeschlagen",
+        (De, DeleteAllow) => "Zulassen",
+        (De, DeleteSkip) => "Überspringen",
+        (De, DeleteDoForAll) => "Für alle aktuellen Elemente ausführen",
+        (De, DeleteWaitingAdmin) => "Warte auf Windows-Freigabe...",
 
         // ── TURKISH (Türkçe) ──
         (Tr, AllDisks) => "Tüm Diskler",
@@ -1385,6 +1485,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Tr, WelcomeChooseTheme) => "Görünüm",
         (Tr, WelcomeStartBtn) => "Başla",
         (Tr, AiSelectedBar) => "YZ'ye sor:",
+        (Tr, DeleteProgressTitle) => "Yavaşça siliniyor...",
+        (Tr, DeletePausedTitle) => "Silme duraklatıldı",
+        (Tr, DeletePause) => "Duraklat",
+        (Tr, DeleteResume) => "Devam Et",
+        (Tr, DeletePromptPermTitle) => "İzin Gerekli",
+        (Tr, DeletePromptPermBody) => {
+            "Bu öğeyi silmek için izin gerekiyor. Devam etmek için İzin Ver'e tıklayın."
+        }
+        (Tr, DeletePromptInUseTitle) => "Dosya Kullanımda",
+        (Tr, DeletePromptInUseBody) => {
+            "Bu öğe başka bir programda açık. Kapatıp tekrar deneyin veya atlayın."
+        }
+        (Tr, DeletePromptErrorTitle) => "Öğe Silinemedi",
+        (Tr, DeleteAllow) => "İzin Ver",
+        (Tr, DeleteSkip) => "Atla",
+        (Tr, DeleteDoForAll) => "Tüm öğeler için uygula",
+        (Tr, DeleteWaitingAdmin) => "Windows izni bekleniyor...",
 
         // ── RUSSIAN (Русский) ──
         (Ru, AllDisks) => "Все диски",
@@ -1563,6 +1680,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ru, WelcomeChooseTheme) => "Оформление",
         (Ru, WelcomeStartBtn) => "Начать",
         (Ru, AiSelectedBar) => "Спросить ИИ о:",
+        (Ru, DeleteProgressTitle) => "Плавное удаление...",
+        (Ru, DeletePausedTitle) => "Удаление на паузе",
+        (Ru, DeletePause) => "Пауза",
+        (Ru, DeleteResume) => "Продолжить",
+        (Ru, DeletePromptPermTitle) => "Требуется разрешение",
+        (Ru, DeletePromptPermBody) => {
+            "Нужны права для удаления этого объекта. Нажмите Разрешить, чтобы продолжить."
+        }
+        (Ru, DeletePromptInUseTitle) => "Файл используется",
+        (Ru, DeletePromptInUseBody) => {
+            "Объект открыт в другой программе. Закройте её и повторите или пропустите."
+        }
+        (Ru, DeletePromptErrorTitle) => "Не удалось удалить",
+        (Ru, DeleteAllow) => "Разрешить",
+        (Ru, DeleteSkip) => "Пропустить",
+        (Ru, DeleteDoForAll) => "Применить ко всем элементам",
+        (Ru, DeleteWaitingAdmin) => "Ожидание разрешения Windows...",
 
         // ── SIMPLIFIED CHINESE (中文) ──
         (Zh, AllDisks) => "所有磁盘",
@@ -1737,6 +1871,19 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Zh, WelcomeChooseTheme) => "外观",
         (Zh, WelcomeStartBtn) => "开始使用",
         (Zh, AiSelectedBar) => "向 AI 询问:",
+        (Zh, DeleteProgressTitle) => "正在温和删除...",
+        (Zh, DeletePausedTitle) => "已暂停删除",
+        (Zh, DeletePause) => "暂停",
+        (Zh, DeleteResume) => "继续",
+        (Zh, DeletePromptPermTitle) => "需要权限",
+        (Zh, DeletePromptPermBody) => "删除此项目需要权限。点击“允许”以解锁权限并继续。",
+        (Zh, DeletePromptInUseTitle) => "文件正在使用中",
+        (Zh, DeletePromptInUseBody) => "此项目正在被其他程序占用。请关闭后重试，或跳过。",
+        (Zh, DeletePromptErrorTitle) => "无法删除项目",
+        (Zh, DeleteAllow) => "允许",
+        (Zh, DeleteSkip) => "跳过",
+        (Zh, DeleteDoForAll) => "对所有当前项目执行此操作（全部允许）",
+        (Zh, DeleteWaitingAdmin) => "正在等待 Windows 权限...",
 
         // ── JAPANESE (日本語) ──
         (Ja, AllDisks) => "全ドライブ",
@@ -1913,6 +2060,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ja, WelcomeChooseTheme) => "テーマ",
         (Ja, WelcomeStartBtn) => "はじめる",
         (Ja, AiSelectedBar) => "AIに聞く:",
+        (Ja, DeleteProgressTitle) => "ゆっくり削除中...",
+        (Ja, DeletePausedTitle) => "削除を一時停止中",
+        (Ja, DeletePause) => "一時停止",
+        (Ja, DeleteResume) => "再開",
+        (Ja, DeletePromptPermTitle) => "アクセス許可が必要",
+        (Ja, DeletePromptPermBody) => {
+            "この項目を削除するには権限が必要です。「許可」を押して続行してください。"
+        }
+        (Ja, DeletePromptInUseTitle) => "ファイルが使用中",
+        (Ja, DeletePromptInUseBody) => {
+            "別のプログラムで使用中です。閉じて再試行するか、スキップしてください。"
+        }
+        (Ja, DeletePromptErrorTitle) => "削除できませんでした",
+        (Ja, DeleteAllow) => "許可",
+        (Ja, DeleteSkip) => "スキップ",
+        (Ja, DeleteDoForAll) => "現在のすべての項目に適用する",
+        (Ja, DeleteWaitingAdmin) => "Windowsの許可を待機中...",
 
         // ── KOREAN (한국어) ──
         (Ko, AllDisks) => "전체 디스크",
@@ -2089,6 +2253,23 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ko, WelcomeChooseTheme) => "테마",
         (Ko, WelcomeStartBtn) => "시작하기",
         (Ko, AiSelectedBar) => "AI에게 묻기:",
+        (Ko, DeleteProgressTitle) => "부드럽게 삭제 중...",
+        (Ko, DeletePausedTitle) => "삭제 일시 중지됨",
+        (Ko, DeletePause) => "일시 중지",
+        (Ko, DeleteResume) => "재개",
+        (Ko, DeletePromptPermTitle) => "권한 필요",
+        (Ko, DeletePromptPermBody) => {
+            "이 항목을 삭제하려면 권한이 필요합니다. 허용을 눌러 계속하세요."
+        }
+        (Ko, DeletePromptInUseTitle) => "파일 사용 중",
+        (Ko, DeletePromptInUseBody) => {
+            "다른 프로그램에서 열려 있습니다. 닫고 다시 시도하거나 건너뛰세요."
+        }
+        (Ko, DeletePromptErrorTitle) => "삭제할 수 없음",
+        (Ko, DeleteAllow) => "허용",
+        (Ko, DeleteSkip) => "건너뛰기",
+        (Ko, DeleteDoForAll) => "현재 모든 항목에 적용 (모두 허용)",
+        (Ko, DeleteWaitingAdmin) => "Windows 권한 대기 중...",
     }
 }
 

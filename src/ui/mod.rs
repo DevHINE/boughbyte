@@ -1,6 +1,7 @@
 pub mod ai_advisor;
 #[allow(dead_code)]
 pub mod charts;
+pub mod delete_panel;
 pub mod feedback;
 pub mod i18n;
 pub mod status_bar;
@@ -13,10 +14,15 @@ pub mod treemap;
 pub mod update_banner;
 
 use crate::ui::ai_advisor::{AiAdvisorAction, AiAdvisorState, AiSubTab};
+use crate::ui::delete_panel::{
+    ActiveDeleteState, show_delete_progress_card, show_delete_prompt_modal,
+};
 use crate::ui::feedback::{FeedbackAction, FeedbackContext, FeedbackModalState};
 use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::status_bar::{CacheStatus, SessionDiff, StatusBarAction, show_status_bar};
-use crate::ui::text::{install_unicode_fallback_fonts, shape_for_display};
+use crate::ui::text::{
+    build_unicode_font_definitions, install_fast_startup_fonts, shape_for_display,
+};
 use crate::ui::theme::{
     Palette, ThemeMode, apply_theme, draw_animated_scan_bar, draw_progress_bar,
     draw_shield_icon_sized,
@@ -29,17 +35,18 @@ use crate::ui::tree_view::{
 use crate::ui::update_banner::{UpdateBannerAction, UpdateBannerState};
 use boughbyte::ai::{
     self, AiSettings, AuditFinding, ChatMessage, ChatRole, PathPrivacyMap, SafetyLevel,
+    SmartAuditReport,
 };
 use boughbyte::cache::{self, SyncOutcome};
 use boughbyte::model::{
     DisplayMode, DriveInfo, NodeId, ScanProgress, ScanStats, ScanTree, SizeUnit, SortColumn,
     SortDir, format_bytes,
 };
-use boughbyte::scanner;
 use boughbyte::scanner::context_menu::{
     self, BoughByteMenuAction, MultiMenuResult, NativeMenuResult,
     is_explorer_context_menu_registered, sync_explorer_context_menu,
 };
+use boughbyte::scanner::{self, DeleteEvent, DeleteRequestItem};
 use boughbyte::updater::{self, CURRENT_VERSION, UpdateInfo, UpdateStatus};
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
@@ -305,7 +312,7 @@ impl ScanBaseline {
     }
 }
 
-fn drop_tree_async(old: Option<ScanTree>) {
+fn drop_tree_async(old: Option<Arc<ScanTree>>) {
     if let Some(tree) = old {
         if tree.nodes.len() > 2_000 {
             std::thread::spawn(move || drop(tree));
@@ -415,6 +422,11 @@ enum AiEvent {
 struct PendingDeleteModal {
     items: Vec<(NodeId, PathBuf, String, u64)>,
     total_allocated: u64,
+}
+
+struct StartupInitData {
+    drives: Vec<DriveInfo>,
+    cache_bytes: u64,
 }
 
 enum UpdateEvent {
@@ -580,12 +592,18 @@ pub struct BoughByteApp {
 
     current_target: Option<ScanTarget>,
     pending_select_path: Option<PathBuf>,
-    tree: Option<ScanTree>,
+    pending_startup_path: Option<PathBuf>,
+    tree: Option<Arc<ScanTree>>,
     tree_gen: u64,
     scan_generation: u64,
     baseline: Option<ScanBaseline>,
     baseline_user_mutated: bool,
     active_scan: Option<ActiveScan>,
+    startup_init_rx: Option<Receiver<StartupInitData>>,
+    fonts_rx: Option<Receiver<egui::FontDefinitions>>,
+    local_audit_rx: Option<Receiver<(u64, SmartAuditReport)>>,
+    baseline_rx: Option<Receiver<ScanBaseline>>,
+    sort_rx: Option<Receiver<(u64, ScanTree)>>,
     drives_refresh_rx: Option<Receiver<Vec<DriveInfo>>>,
     cache_status: CacheStatus,
     cached_cache_bytes: u64,
@@ -600,6 +618,7 @@ pub struct BoughByteApp {
 
     context_menu_rx: Option<Receiver<ContextMenuReply>>,
     pending_delete: Option<PendingDeleteModal>,
+    active_delete: Option<ActiveDeleteState>,
 
     show_welcome_modal: bool,
     show_admin_modal: bool,
@@ -615,18 +634,25 @@ pub struct BoughByteApp {
     pending_settings_save_at: Option<Instant>,
     last_observed_window_size: Option<[f32; 2]>,
     zoom_scroll_accum: f32,
+    startup_started_at: Instant,
+    is_closing: bool,
 }
 
 impl BoughByteApp {
     pub fn new(ctx: &egui::Context, initial_path: Option<PathBuf>) -> Self {
-        // Install Windows Unicode fallback fonts before first frame so Arabic/CJK/international
-        // file & folder names render crisply with zero missing-glyph boxes.
-        install_unicode_fallback_fonts(ctx);
-
-        // Remove any leftover .old executable from a prior auto-update
-        updater::cleanup_old_binary();
-
         let settings = AppSettings::load();
+
+        // Load only the fast ~900 KB primary Unicode font synchronously (< 2ms) so the window
+        // opens instantaneously; load the heavy ~45 MB CJK/symbol fallback fonts on a background thread.
+        install_fast_startup_fonts(ctx, settings.language.code());
+        let (fonts_tx, fonts_rx) = mpsc::channel();
+        let ctx_fonts = ctx.clone();
+        std::thread::spawn(move || {
+            let full_fonts = build_unicode_font_definitions();
+            let _ = fonts_tx.send(full_fonts);
+            ctx_fonts.request_repaint();
+        });
+
         // Sync native Win32 Shell context menu dark/light mode with BoughByte's theme.
         scanner::set_native_menu_dark_mode(settings.theme == ThemeMode::Dark);
         // Disable egui's built-in unpersisted zoom so BoughByte owns Ctrl+/Ctrl-/Ctrl+0/Ctrl+Wheel
@@ -634,15 +660,26 @@ impl BoughByteApp {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.set_zoom_factor(settings.ui_zoom);
 
-        let drives = scanner::list_drives();
         let is_elevated = scanner::is_elevated();
-        let cached_cache_bytes = cache::cache_total_bytes();
 
-        // Auto-sync HKCU Windows Explorer context menu on startup when enabled so portable .exe
-        // automatically registers "Scan with BoughByte" with its icon.
-        if settings.explorer_context_menu && !is_explorer_context_menu_registered() {
-            let _ = sync_explorer_context_menu(true);
-        }
+        // Move ALL startup disk/registry/cache I/O completely off the main thread so the window
+        // renders its first frame immediately with zero hitching!
+        let sync_ctx_menu = settings.explorer_context_menu;
+        let (startup_tx, startup_rx) = mpsc::channel();
+        let ctx_startup = ctx.clone();
+        std::thread::spawn(move || {
+            updater::cleanup_old_binary();
+            if sync_ctx_menu && !is_explorer_context_menu_registered() {
+                let _ = sync_explorer_context_menu(true);
+            }
+            let drives = scanner::list_drives();
+            let cache_bytes = cache::cache_total_bytes();
+            let _ = startup_tx.send(StartupInitData {
+                drives,
+                cache_bytes,
+            });
+            ctx_startup.request_repaint();
+        });
 
         let show_welcome_modal = !settings.onboarding_completed;
         let show_admin_modal = !show_welcome_modal
@@ -657,22 +694,28 @@ impl BoughByteApp {
 
         let initial_window_size = settings.window_size;
 
-        let mut app = Self {
+        Self {
             settings,
-            drives,
+            drives: Vec::new(),
             is_elevated,
             logo_tex: None,
             current_target: None,
             pending_select_path: None,
+            pending_startup_path: initial_path,
             tree: None,
             tree_gen: 0,
             scan_generation: 0,
             baseline: None,
             baseline_user_mutated: false,
             active_scan: None,
+            startup_init_rx: Some(startup_rx),
+            fonts_rx: Some(fonts_rx),
+            local_audit_rx: None,
+            baseline_rx: None,
+            sort_rx: None,
             drives_refresh_rx: None,
             cache_status: CacheStatus::None,
-            cached_cache_bytes,
+            cached_cache_bytes: 0,
             animated_counters: AnimatedCounters::default(),
             tree_view,
             filter_text: String::new(),
@@ -681,6 +724,7 @@ impl BoughByteApp {
             ai_models_rx: None,
             context_menu_rx: None,
             pending_delete: None,
+            active_delete: None,
             show_welcome_modal,
             show_admin_modal,
             admin_modal_remember: false,
@@ -693,22 +737,9 @@ impl BoughByteApp {
             pending_settings_save_at: None,
             last_observed_window_size: initial_window_size,
             zoom_scroll_accum: 0.0,
-        };
-
-        if app.settings.auto_check_updates {
-            app.start_update_check(false);
+            startup_started_at: Instant::now(),
+            is_closing: false,
         }
-
-        if let Some(path) = initial_path {
-            app.start_scan_target(path);
-        } else if !app.drives.is_empty() {
-            // Automatically start scanning all local disks on launch (instant cache + USN delta
-            // when available, or immediate live turbo scan on first run). The user can Resync,
-            // switch drives, or browse any folder along the way at any time.
-            app.start_scan_all_disks_internal(false);
-        }
-
-        app
     }
 
     fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -903,10 +934,103 @@ impl BoughByteApp {
         }
     }
 
+    fn poll_background_init(&mut self, ctx: &egui::Context) {
+        if let Some(ref rx) = self.fonts_rx {
+            match rx.try_recv() {
+                Ok(full_fonts) => {
+                    self.fonts_rx = None;
+                    ctx.set_fonts(full_fonts);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.fonts_rx = None;
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.startup_init_rx {
+            match rx.try_recv() {
+                Ok(data) => {
+                    self.startup_init_rx = None;
+                    self.drives = data.drives;
+                    self.cached_cache_bytes = data.cache_bytes;
+                    if self.settings.auto_check_updates {
+                        self.start_update_check(false);
+                    }
+                    if let Some(path) = self.pending_startup_path.take() {
+                        self.start_scan_target(path);
+                    } else if !self.drives.is_empty() && self.current_target.is_none() {
+                        self.start_scan_all_disks_internal(false);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.startup_init_rx = None;
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.local_audit_rx {
+            match rx.try_recv() {
+                Ok((gen_id, report)) => {
+                    self.local_audit_rx = None;
+                    if gen_id == self.tree_gen {
+                        self.ai_advisor.report = Some(report);
+                        self.ai_advisor.report_tree_gen = gen_id;
+                        self.ai_advisor.last_error = None;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.local_audit_rx = None;
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.baseline_rx {
+            match rx.try_recv() {
+                Ok(next) => {
+                    self.baseline_rx = None;
+                    if self.current_target_key().as_deref() == Some(next.target_key.as_str()) {
+                        drop_baseline_async(self.baseline.replace(next));
+                        self.baseline_user_mutated = false;
+                        self.show_toast("Before/After baseline reset.", false);
+                    } else {
+                        drop_baseline_async(Some(next));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.baseline_rx = None;
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.sort_rx {
+            match rx.try_recv() {
+                Ok((gen_id, sorted_tree)) => {
+                    self.sort_rx = None;
+                    if gen_id == self.tree_gen {
+                        let old = self.tree.replace(Arc::new(sorted_tree));
+                        drop_tree_async(old);
+                        self.tree_view.mark_dirty();
+                    } else {
+                        drop_tree_async(Some(Arc::new(sorted_tree)));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sort_rx = None;
+                }
+            }
+        }
+    }
+
     fn sync_tree_drive_free_space(&mut self) {
-        let Some(ref mut tree) = self.tree else {
+        let Some(ref mut tree_arc) = self.tree else {
             return;
         };
+        let tree = Arc::make_mut(tree_arc);
         if tree.is_virtual_root {
             tree.stats.drive_total_bytes = self
                 .drives
@@ -957,7 +1081,7 @@ impl BoughByteApp {
         }
 
         cached_tree.stats.is_partial = false;
-        let old = self.tree.replace(cached_tree);
+        let old = self.tree.replace(Arc::new(cached_tree));
         drop_tree_async(old);
         self.tree_gen = self.tree_gen.wrapping_add(1);
         self.tree_view.mark_dirty();
@@ -1032,7 +1156,7 @@ impl BoughByteApp {
             let init_tree = ScanTree::new_virtual_root(&self.drives);
             self.tree_view.reset_for_tree(&init_tree);
             self.ai_advisor.reset_for_new_target();
-            self.tree = Some(init_tree);
+            self.tree = Some(Arc::new(init_tree));
             self.tree_gen = self.tree_gen.wrapping_add(1);
         }
 
@@ -1277,7 +1401,7 @@ impl BoughByteApp {
             );
             self.tree_view.reset_for_tree(&init_tree);
             self.ai_advisor.reset_for_new_target();
-            self.tree = Some(init_tree);
+            self.tree = Some(Arc::new(init_tree));
             self.tree_gen = self.tree_gen.wrapping_add(1);
         }
 
@@ -1458,7 +1582,7 @@ impl BoughByteApp {
     }
 
     fn ensure_local_audit_fresh(&mut self) {
-        if self.active_scan.is_some() {
+        if self.active_scan.is_some() || self.local_audit_rx.is_some() {
             return;
         }
         let Some(ref tree) = self.tree else {
@@ -1468,47 +1592,38 @@ impl BoughByteApp {
             return;
         }
         if self.ai_advisor.report.is_none() || self.ai_advisor.report_tree_gen != self.tree_gen {
-            self.run_local_audit_now();
+            self.run_local_audit_async();
         }
     }
 
-    fn run_local_audit_now(&mut self) {
+    fn run_local_audit_async(&mut self) {
         let Some(ref tree) = self.tree else {
             return;
         };
-        let report = ai::analyzer::run_local_audit(
-            tree,
-            self.settings.ai.unused_days_threshold,
-            self.settings.language.is_rtl(),
-        );
-        self.ai_advisor.report = Some(report);
-        self.ai_advisor.report_tree_gen = self.tree_gen;
-        self.ai_advisor.last_error = None;
+        let tree_arc = Arc::clone(tree);
+        let gen_id = self.tree_gen;
+        let threshold = self.settings.ai.unused_days_threshold;
+        let is_rtl = self.settings.language.is_rtl();
+        let (tx, rx) = mpsc::channel();
+        self.local_audit_rx = Some(rx);
+        std::thread::spawn(move || {
+            let report = ai::analyzer::run_local_audit(&tree_arc, threshold, is_rtl);
+            let _ = tx.send((gen_id, report));
+        });
     }
 
     fn start_ai_deep_audit(&mut self) {
         if self.ai_rx.is_some() {
             return;
         }
-        self.ensure_local_audit_fresh();
         let Some(ref tree) = self.tree else {
             return;
         };
         let is_rtl = self.settings.language.is_rtl();
         let lang_instruction = self.settings.language.ai_prompt_instruction().to_string();
-        let local_report = self.ai_advisor.report.clone().unwrap_or_else(|| {
-            ai::analyzer::run_local_audit(tree, self.settings.ai.unused_days_threshold, is_rtl)
-        });
+        let existing_report = self.ai_advisor.report.clone();
         let settings = self.settings.ai.clone();
-        let privacy = PathPrivacyMap::new(settings.anonymize_username);
-        let dossier = ai::analyzer::build_ai_disk_dossier(
-            tree,
-            &local_report,
-            &privacy,
-            settings.unused_days_threshold,
-            settings.recommended_dossier_chars(),
-        );
-        let tree_clone = tree.clone();
+        let tree_arc = Arc::clone(tree);
         let tree_gen = self.tree_gen;
 
         self.ai_advisor.last_error = None;
@@ -1520,10 +1635,21 @@ impl BoughByteApp {
         let (tx, rx) = mpsc::channel();
         self.ai_rx = Some(rx);
         std::thread::spawn(move || {
+            let local_report = existing_report.unwrap_or_else(|| {
+                ai::analyzer::run_local_audit(&tree_arc, settings.unused_days_threshold, is_rtl)
+            });
+            let privacy = PathPrivacyMap::new(settings.anonymize_username);
+            let dossier = ai::analyzer::build_ai_disk_dossier(
+                &tree_arc,
+                &local_report,
+                &privacy,
+                settings.unused_days_threshold,
+                settings.recommended_dossier_chars(),
+            );
             let result = ai::client::run_ai_deep_audit(
                 &settings,
                 &dossier,
-                &tree_clone,
+                &tree_arc,
                 &privacy,
                 &lang_instruction,
             );
@@ -1578,24 +1704,14 @@ impl BoughByteApp {
         if self.ai_rx.is_some() || question.trim().is_empty() {
             return;
         }
-        self.ensure_local_audit_fresh();
         let Some(ref tree) = self.tree else {
             return;
         };
         let is_rtl = self.settings.language.is_rtl();
         let lang_instruction = self.settings.language.ai_prompt_instruction().to_string();
-        let local_report = self.ai_advisor.report.clone().unwrap_or_else(|| {
-            ai::analyzer::run_local_audit(tree, self.settings.ai.unused_days_threshold, is_rtl)
-        });
+        let existing_report = self.ai_advisor.report.clone();
         let settings = self.settings.ai.clone();
-        let privacy = PathPrivacyMap::new(settings.anonymize_username);
-        let dossier = ai::analyzer::build_ai_disk_dossier(
-            tree,
-            &local_report,
-            &privacy,
-            settings.unused_days_threshold,
-            settings.recommended_dossier_chars(),
-        );
+        let tree_arc = Arc::clone(tree);
         let history = self.ai_advisor.chat_messages.clone();
 
         self.ai_advisor.chat_messages.push(ChatMessage {
@@ -1612,6 +1728,17 @@ impl BoughByteApp {
         let (tx, rx) = mpsc::channel();
         self.ai_rx = Some(rx);
         std::thread::spawn(move || {
+            let local_report = existing_report.unwrap_or_else(|| {
+                ai::analyzer::run_local_audit(&tree_arc, settings.unused_days_threshold, is_rtl)
+            });
+            let privacy = PathPrivacyMap::new(settings.anonymize_username);
+            let dossier = ai::analyzer::build_ai_disk_dossier(
+                &tree_arc,
+                &local_report,
+                &privacy,
+                settings.unused_days_threshold,
+                settings.recommended_dossier_chars(),
+            );
             let result = ai::client::run_ai_chat(
                 &settings,
                 &dossier,
@@ -1805,7 +1932,7 @@ impl BoughByteApp {
             }
         }
 
-        let old = self.tree.replace(tree);
+        let old = self.tree.replace(Arc::new(tree));
         drop_tree_async(old);
         self.tree_gen = self.tree_gen.wrapping_add(1);
         self.tree_view.mark_dirty();
@@ -1895,11 +2022,11 @@ impl BoughByteApp {
                             baseline,
                             has_checkpoints,
                         }) {
-                            drop_tree_async(Some(old.tree));
+                            drop_tree_async(Some(Arc::new(old.tree)));
                             drop_baseline_async(old.baseline);
                         }
                     } else {
-                        drop_tree_async(Some(tree));
+                        drop_tree_async(Some(Arc::new(tree)));
                         drop_baseline_async(baseline);
                     }
                 }
@@ -1910,10 +2037,10 @@ impl BoughByteApp {
                 }) => {
                     if generation == current_gen {
                         if let Some((old_snap, _)) = latest_snapshot.replace((tree, sorted_by)) {
-                            drop_tree_async(Some(old_snap));
+                            drop_tree_async(Some(Arc::new(old_snap)));
                         }
                     } else {
-                        drop_tree_async(Some(tree));
+                        drop_tree_async(Some(Arc::new(tree)));
                     }
                 }
                 Ok(ScanEvent::UsnSyncFinished {
@@ -1936,7 +2063,7 @@ impl BoughByteApp {
                         });
                         break;
                     } else {
-                        drop_tree_async(tree);
+                        drop_tree_async(tree.map(Arc::new));
                         drop_baseline_async(baseline);
                     }
                 }
@@ -1964,7 +2091,7 @@ impl BoughByteApp {
                         break;
                     } else {
                         if let Ok(t) = result {
-                            drop_tree_async(Some(t));
+                            drop_tree_async(Some(Arc::new(t)));
                         }
                         drop_baseline_async(baseline);
                     }
@@ -2001,7 +2128,7 @@ impl BoughByteApp {
         if let Some(usn) = usn_finished {
             self.active_scan = None;
             if let Some((stale_snap, _)) = latest_snapshot {
-                drop_tree_async(Some(stale_snap));
+                drop_tree_async(Some(Arc::new(stale_snap)));
             }
             if !usn.drives.is_empty() {
                 self.drives = usn.drives;
@@ -2036,7 +2163,7 @@ impl BoughByteApp {
         } else if let Some(done) = finished {
             self.active_scan = None;
             if let Some((stale_snap, _)) = latest_snapshot {
-                drop_tree_async(Some(stale_snap));
+                drop_tree_async(Some(Arc::new(stale_snap)));
             }
             self.cache_status = CacheStatus::None;
             match done.result {
@@ -2065,7 +2192,7 @@ impl BoughByteApp {
                 CacheStatus::RefreshingInBackground | CacheStatus::CheckingChanges
             ) || self.tree.as_ref().is_some_and(|t| !t.stats.is_partial);
             if preserve_existing {
-                drop_tree_async(Some(snap));
+                drop_tree_async(Some(Arc::new(snap)));
             } else {
                 if let Some(ref mut act) = self.active_scan {
                     act.first_snapshot_applied = true;
@@ -2191,9 +2318,14 @@ impl BoughByteApp {
         }
     }
 
-    fn remove_paths_from_tree(&mut self, targets: &[(Option<NodeId>, PathBuf)]) -> usize {
+    fn remove_paths_from_tree(
+        &mut self,
+        targets: &[(Option<NodeId>, PathBuf)],
+        refresh_drives: bool,
+    ) -> usize {
         let mut removed_count = 0usize;
-        if let Some(ref mut tree) = self.tree {
+        if let Some(ref mut tree_arc) = self.tree {
+            let tree = Arc::make_mut(tree_arc);
             for (hint_id, path) in targets {
                 let target_id = hint_id
                     .and_then(|nid| {
@@ -2226,7 +2358,6 @@ impl BoughByteApp {
                 if let Some(sel) = self.tree_view.selected {
                     self.tree_view.selected_nodes.insert(sel);
                 }
-                tree.analytics = scanner::compute_analytics(tree);
                 self.baseline_user_mutated = true;
                 self.tree_gen = self.tree_gen.wrapping_add(1);
                 self.tree_view.mark_dirty();
@@ -2235,13 +2366,17 @@ impl BoughByteApp {
                 self.ai_advisor.report_tree_gen = self.tree_gen;
             }
         }
-        if removed_count > 0 {
+        if removed_count > 0 && refresh_drives {
             self.spawn_async_drives_refresh();
         }
         removed_count
     }
 
     fn request_delete_nodes(&mut self, ids: &[NodeId]) {
+        if self.active_delete.is_some() {
+            self.show_toast("A deletion is already in progress.", false);
+            return;
+        }
         let Some(ref tree) = self.tree else {
             return;
         };
@@ -2278,50 +2413,126 @@ impl BoughByteApp {
         });
     }
 
-    fn execute_delete_items(&mut self, items: Vec<(NodeId, PathBuf, String, u64)>) {
-        let total = items.len();
-        let mut deleted_targets: Vec<(Option<NodeId>, PathBuf)> = Vec::new();
-        let mut last_deleted_name = String::new();
-        let mut failed_count = 0usize;
-        let mut last_err = String::new();
+    fn start_gentle_delete_items(&mut self, items: Vec<(NodeId, PathBuf, String, u64)>) {
+        if items.is_empty() {
+            return;
+        }
+        let total_items = items.len();
+        let total_bytes = items
+            .iter()
+            .fold(0u64, |acc, (_, _, _, alloc)| acc.saturating_add(*alloc));
+        let reqs: Vec<DeleteRequestItem> = items
+            .into_iter()
+            .map(|(nid, path, name, allocated)| DeleteRequestItem {
+                node_id: Some(nid),
+                path,
+                name,
+                allocated,
+            })
+            .collect();
+        let handle = scanner::start_gentle_delete(reqs);
+        self.active_delete = Some(ActiveDeleteState::new(handle, total_items, total_bytes));
+    }
 
-        for (nid, path, name, _) in items {
-            match scanner::move_to_recycle_bin(&path) {
-                Ok(()) => {
-                    last_deleted_name = name;
-                    deleted_targets.push((Some(nid), path));
-                }
-                Err(err) => {
-                    failed_count += 1;
-                    last_err = err;
+    fn poll_delete(&mut self, dt: f32) {
+        let mut removed_targets: Vec<(Option<NodeId>, PathBuf)> = Vec::new();
+        let mut finished_info: Option<(usize, usize, u64, bool)> = None;
+        let mut disconnected = false;
+
+        if let Some(ref mut state) = self.active_delete {
+            state.step_animation(dt);
+            loop {
+                match state.handle.rx.try_recv() {
+                    Ok(DeleteEvent::Progress {
+                        completed_units,
+                        total_units,
+                        bytes_freed,
+                        total_bytes,
+                        current_name,
+                        current_path,
+                        deleted_files,
+                        skipped_count,
+                    }) => {
+                        state.completed_units = completed_units;
+                        state.total_units = total_units.max(1);
+                        state.bytes_freed = bytes_freed;
+                        state.total_bytes = total_bytes;
+                        state.current_name = current_name;
+                        state.current_path = current_path;
+                        state.deleted_files = deleted_files;
+                        state.skipped_count = skipped_count;
+                        state.waiting_elevation = None;
+                    }
+                    Ok(DeleteEvent::ItemRemoved {
+                        node_id,
+                        path,
+                        freed_bytes: _,
+                    }) => {
+                        removed_targets.push((node_id, path));
+                    }
+                    Ok(DeleteEvent::NeedDecision(prompt)) => {
+                        state.waiting_elevation = None;
+                        state.active_prompt = Some(prompt);
+                        state.prompt_apply_all = false;
+                    }
+                    Ok(DeleteEvent::WaitingElevation { count }) => {
+                        state.waiting_elevation = Some(count);
+                    }
+                    Ok(DeleteEvent::Finished {
+                        deleted_items,
+                        skipped_items,
+                        freed_bytes,
+                        cancelled,
+                    }) => {
+                        finished_info =
+                            Some((deleted_items, skipped_items, freed_bytes, cancelled));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
         }
 
-        let deleted_ok = deleted_targets.len();
-        if deleted_ok > 0 {
-            self.remove_paths_from_tree(&deleted_targets);
+        if !removed_targets.is_empty() {
+            self.remove_paths_from_tree(&removed_targets, false);
         }
 
-        if failed_count == 0 {
-            if deleted_ok == 1 {
+        if let Some((deleted_items, skipped_items, freed_bytes, cancelled)) = finished_info {
+            self.active_delete = None;
+            if deleted_items > 0 {
+                self.spawn_async_drives_refresh();
+            }
+            let unit = self.settings.unit;
+            if cancelled {
+                self.show_toast("Deletion cancelled.", false);
+            } else if skipped_items > 0 {
                 self.show_toast(
-                    format!("Moved '{}' to Recycle Bin", last_deleted_name),
+                    format!(
+                        "Freed {} ({deleted_items} deleted, {skipped_items} skipped)",
+                        format_bytes(freed_bytes, unit)
+                    ),
                     false,
                 );
-            } else if deleted_ok > 1 {
-                self.show_toast(format!("Moved {} items to Recycle Bin", deleted_ok), false);
+            } else if freed_bytes > 0 {
+                self.show_toast(
+                    format!(
+                        "Moved to Recycle Bin — freed {}",
+                        format_bytes(freed_bytes, unit)
+                    ),
+                    false,
+                );
+            } else if deleted_items > 0 {
+                self.show_toast(
+                    format!("Moved {deleted_items} item(s) to Recycle Bin"),
+                    false,
+                );
             }
-        } else if deleted_ok > 0 {
-            self.show_toast(
-                format!(
-                    "Moved {} of {} items to Recycle Bin ({} failed)",
-                    deleted_ok, total, failed_count
-                ),
-                true,
-            );
-        } else {
-            self.show_toast(format!("Delete failed: {last_err}"), true);
+        } else if disconnected {
+            self.active_delete = None;
         }
     }
 
@@ -2366,7 +2577,7 @@ impl BoughByteApp {
                             (hint, rp.clone())
                         })
                         .collect();
-                    let removed = self.remove_paths_from_tree(&targets);
+                    let removed = self.remove_paths_from_tree(&targets, true);
                     if removed == 1 {
                         let name = removed_paths[0]
                             .file_name()
@@ -2411,11 +2622,15 @@ impl BoughByteApp {
                 ctx.copy_text(s.clone());
                 self.show_toast(format!("Copied: {s}"), false);
             }
+            Ok(NativeMenuResult::Custom(BoughByteMenuAction::Delete)) => {
+                self.request_delete_nodes(&[reply.node_id]);
+            }
             Ok(NativeMenuResult::ShellCommandInvoked {
                 path_exists_after: false,
             }) => {
                 // Item was deleted or moved by the shell command — remove from tree immediately!
-                let removed = self.remove_paths_from_tree(&[(Some(reply.node_id), reply.path)]);
+                let removed =
+                    self.remove_paths_from_tree(&[(Some(reply.node_id), reply.path)], true);
                 if removed > 0 {
                     self.show_toast(format!("Removed '{}'", reply.name), false);
                 }
@@ -3005,7 +3220,7 @@ impl BoughByteApp {
             self.settings.language = l;
             self.save_settings_now();
             if self.tree.is_some() && self.active_scan.is_none() {
-                self.run_local_audit_now();
+                self.run_local_audit_async();
             }
         }
         if let Some(mode) = selected_theme
@@ -3390,7 +3605,7 @@ impl BoughByteApp {
 
         if confirm {
             if let Some(modal) = self.pending_delete.take() {
-                self.execute_delete_items(modal.items);
+                self.start_gentle_delete_items(modal.items);
             }
         } else if cancel {
             self.pending_delete = None;
@@ -3443,19 +3658,51 @@ impl BoughByteApp {
 
 impl eframe::App for BoughByteApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_settings_now();
+        // Cancel any running background workers immediately so nothing lingers.
+        if let Some(active) = self.active_scan.take() {
+            active.progress.cancel();
+        }
+        if let Some(del) = self.active_delete.take() {
+            del.handle.cancel();
+        }
+        if self.pending_settings_save_at.is_some() {
+            self.save_settings_now();
+        }
+        // Skip millions of redundant heap `free()` calls right before OS process exit so closing
+        // the app is instantaneous (< 5ms) while Windows reclaims virtual memory in O(1).
+        std::mem::forget(self.tree.take());
+        std::mem::forget(self.baseline.take());
+        std::mem::forget(self.ai_advisor.report.take());
+        std::mem::forget(std::mem::take(&mut self.tree_view));
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Ultra-smooth instant shutdown: hide the native window on the very frame Close is clicked
+        // so the window vanishes immediately while teardown finishes invisibly in the background.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.is_closing {
+            self.is_closing = true;
+            if let Some(ref active) = self.active_scan {
+                active.progress.cancel();
+            }
+            if let Some(ref del) = self.active_delete {
+                del.handle.cancel();
+            }
+            self.save_settings_now();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
+
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.033);
+
+        self.poll_background_init(ctx);
         self.poll_scan();
+        self.poll_delete(dt);
         self.poll_drives_refresh();
         self.poll_context_menu(ctx);
         self.poll_updates();
         self.poll_ai();
         self.track_window_size(ctx);
         self.flush_debounced_settings();
-
-        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.033);
 
         let palette = if self.theme_applied != Some(self.settings.theme) {
             self.theme_applied = Some(self.settings.theme);
@@ -3478,7 +3725,11 @@ impl eframe::App for BoughByteApp {
             || self.show_admin_modal
             || self.feedback_modal.open
             || self.ai_advisor.models_modal_open
-            || self.pending_delete.is_some();
+            || self.pending_delete.is_some()
+            || self
+                .active_delete
+                .as_ref()
+                .is_some_and(|d| d.active_prompt.is_some());
         let focus_filter =
             !modal_open && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
         let trigger_refresh = !modal_open && ctx.input(|i| i.key_pressed(egui::Key::F5));
@@ -3730,7 +3981,7 @@ impl eframe::App for BoughByteApp {
                     self.settings.language = lang;
                     self.save_settings_now();
                     if self.tree.is_some() && self.active_scan.is_none() {
-                        self.run_local_audit_now();
+                        self.run_local_audit_async();
                     }
                     self.show_toast(format!("Language: {}", lang.native_name()), false);
                 }
@@ -3823,7 +4074,7 @@ impl eframe::App for BoughByteApp {
                     ui,
                     &palette,
                     self.settings.language,
-                    self.tree.as_ref(),
+                    self.tree.as_deref(),
                     is_scanning,
                     progress_snap.as_ref(),
                     &self.cache_status,
@@ -3846,10 +4097,13 @@ impl eframe::App for BoughByteApp {
                     (self.tree.as_ref(), self.current_target_key())
                     && !tree.stats.is_partial
                 {
-                    let next = ScanBaseline::capture(target_key, tree);
-                    drop_baseline_async(self.baseline.replace(next));
-                    self.baseline_user_mutated = false;
-                    self.show_toast("Before/After baseline reset.", false);
+                    let tree_arc = Arc::clone(tree);
+                    let (tx, rx) = mpsc::channel();
+                    self.baseline_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let next = ScanBaseline::capture(target_key, &tree_arc);
+                        let _ = tx.send(next);
+                    });
                 }
             }
         }
@@ -4089,9 +4343,21 @@ impl eframe::App for BoughByteApp {
                 self.settings.sort_column = col;
                 self.settings.sort_dir = dir;
                 self.save_settings_now();
-                if let Some(ref mut tree) = self.tree {
-                    tree.sort_children(col, dir);
-                    self.tree_view.mark_dirty();
+                if let Some(ref mut tree_arc) = self.tree {
+                    if tree_arc.nodes.len() > 25_000 {
+                        let tree_clone_arc = Arc::clone(tree_arc);
+                        let gen_id = self.tree_gen;
+                        let (tx, rx) = mpsc::channel();
+                        self.sort_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let mut sorted = (*tree_clone_arc).clone();
+                            sorted.sort_children(col, dir);
+                            let _ = tx.send((gen_id, sorted));
+                        });
+                    } else {
+                        Arc::make_mut(tree_arc).sort_children(col, dir);
+                        self.tree_view.mark_dirty();
+                    }
                 }
             }
             TreeAction::ColumnWidthsChanged | TreeAction::ColumnWidthsDragStopped => {
@@ -4147,7 +4413,24 @@ impl eframe::App for BoughByteApp {
             }
         }
 
-        // Overlays: First-Run Welcome Setup, Admin Modal, Delete Confirmation, Feedback & Toast
+        // Overlays: Gentle Deletion Progress Card, Windows-Style Permission Prompt, Welcome, Admin, Delete Confirm, Feedback & Toast
+        if let Some(ref mut del_state) = self.active_delete {
+            show_delete_progress_card(
+                del_state,
+                ctx,
+                &palette,
+                self.settings.language,
+                self.settings.unit,
+                anim_time,
+            );
+            show_delete_prompt_modal(
+                del_state,
+                ctx,
+                &palette,
+                self.settings.language,
+                self.settings.unit,
+            );
+        }
         self.render_welcome_setup_modal(ctx, &logo_tex, &palette);
         self.render_admin_startup_modal(ctx, &palette);
         self.render_delete_confirmation_modal(ctx, &palette);
@@ -4168,17 +4451,47 @@ impl eframe::App for BoughByteApp {
         }
         self.render_toast(ctx, &palette);
 
-        // Request full 60fps smooth frames while scanning OR while any counter/row animation
-        // hasn't settled yet; once scanning finishes and animations settle (~0.25s), stop
-        // requesting repaints so idle CPU stays at 0%!
+        // Silky-smooth 160ms startup fade-in so window reveal never feels harsh or choppy.
+        let startup_elapsed = self.startup_started_at.elapsed().as_secs_f32();
+        let startup_fading = startup_elapsed < 0.16;
+        if startup_fading {
+            let t = (startup_elapsed / 0.16).clamp(0.0, 1.0);
+            let eased_out = 1.0 - (1.0 - t) * (1.0 - t);
+            let alpha = ((1.0 - eased_out) * 235.0).round() as u8;
+            if alpha > 0 {
+                let screen = ctx.screen_rect();
+                egui::Area::new(egui::Id::new("startup_fade_veil"))
+                    .fixed_pos(screen.min)
+                    .order(egui::Order::Debug)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        let c = palette.bg_canvas;
+                        ui.painter().rect_filled(
+                            screen,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
+                        );
+                    });
+            }
+        }
+
+        // Request full 60fps smooth frames while scanning, deleting, startup-fading, OR while any
+        // counter/row animation hasn't settled yet; once idle, drop to 0% CPU!
         if self.active_scan.is_some()
+            || self.active_delete.is_some()
+            || startup_fading
             || self.animated_counters.is_animating()
             || self.tree_view.is_animating()
             || self.ai_rx.is_some()
             || self.ai_models_rx.is_some()
         {
             ctx.request_repaint();
-        } else if self.context_menu_rx.is_some()
+        } else if self.startup_init_rx.is_some()
+            || self.fonts_rx.is_some()
+            || self.local_audit_rx.is_some()
+            || self.baseline_rx.is_some()
+            || self.sort_rx.is_some()
+            || self.context_menu_rx.is_some()
             || self.drives_refresh_rx.is_some()
             || matches!(
                 self.update_status,

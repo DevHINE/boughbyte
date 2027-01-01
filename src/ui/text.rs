@@ -4,9 +4,71 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use unicode_bidi::BidiInfo;
 
+/// Installs only the lightweight primary UI fallback font (~900 KB, < 2ms) before the first
+/// frame so startup is instantaneous, while heavy CJK/symbol fonts (~45 MB) load asynchronously
+/// on a background thread. If `preferred_cjk_code` is `"zh"`, `"ja"`, or `"ko"`, loads that
+/// single active CJK font right away so the active UI language renders crisply on frame 1.
+pub fn install_fast_startup_fonts(ctx: &egui::Context, preferred_cjk_code: &str) {
+    let fonts = build_fast_startup_font_definitions(preferred_cjk_code);
+    ctx.set_fonts(fonts);
+}
+
+/// Builds lightweight `FontDefinitions` for instant first-frame startup.
+pub fn build_fast_startup_font_definitions(preferred_cjk_code: &str) -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+
+    #[cfg(windows)]
+    {
+        let fonts_dir = windows_fonts_dir();
+        if fonts_dir.is_dir() {
+            // Fast (~900 KB) primary UI fallback: Latin, Arabic, Hebrew, Cyrillic, Greek, Turkish, Vietnamese
+            try_add_first_available_font(
+                &mut fonts,
+                &fonts_dir,
+                "win_ui_unicode",
+                &[("segoeui.ttf", 0), ("tahoma.ttf", 0), ("arial.ttf", 0)],
+            );
+
+            // Only load a heavy CJK font synchronously if the user's active UI language needs it.
+            match preferred_cjk_code {
+                "zh" => {
+                    try_add_first_available_font(
+                        &mut fonts,
+                        &fonts_dir,
+                        "win_cjk_sc",
+                        &[("msyh.ttc", 0), ("simsun.ttc", 0)],
+                    );
+                }
+                "ja" => {
+                    try_add_first_available_font(
+                        &mut fonts,
+                        &fonts_dir,
+                        "win_cjk_jp",
+                        &[("YuGothR.ttc", 0), ("meiryo.ttc", 0), ("msgothic.ttc", 0)],
+                    );
+                }
+                "ko" => {
+                    try_add_first_available_font(
+                        &mut fonts,
+                        &fonts_dir,
+                        "win_cjk_kr",
+                        &[("malgun.ttf", 0)],
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = preferred_cjk_code;
+
+    fonts
+}
+
 /// Installs Windows system Unicode fallback fonts into `egui` before the first frame so
 /// Arabic, Hebrew, Cyrillic, Greek, Vietnamese, CJK, and symbols render crisply with zero
 /// missing-glyph `□` boxes while keeping `boughbyte.exe` lean and standalone.
+#[allow(dead_code)]
 pub fn install_unicode_fallback_fonts(ctx: &egui::Context) {
     let fonts = build_unicode_font_definitions();
     ctx.set_fonts(fonts);

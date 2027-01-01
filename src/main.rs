@@ -12,6 +12,7 @@ struct CliArgs {
     apply_setup: bool,
     always_admin: Option<bool>,
     context_menu: Option<bool>,
+    elevated_delete_list: Option<PathBuf>,
 }
 
 fn parse_bool_flag(val: &str) -> Option<bool> {
@@ -45,19 +46,30 @@ where
     let mut apply_setup = false;
     let mut always_admin: Option<bool> = None;
     let mut context_menu: Option<bool> = None;
+    let mut elevated_delete_list: Option<PathBuf> = None;
+    let mut expect_elevated_list_path = false;
 
     for arg in args.into_iter().map(Into::into) {
+        if expect_elevated_list_path {
+            elevated_delete_list = Some(normalize_cli_target_arg(arg));
+            expect_elevated_list_path = false;
+            continue;
+        }
         let lossy = arg.to_string_lossy();
         let trimmed = lossy.trim();
         if trimmed.eq_ignore_ascii_case("--no-auto-elevate") {
             no_auto_elevate = true;
         } else if trimmed.eq_ignore_ascii_case("--apply-setup") {
             apply_setup = true;
+        } else if trimmed.eq_ignore_ascii_case("--elevated-delete-list") {
+            expect_elevated_list_path = true;
         } else if let Some((k, v)) = trimmed.split_once('=') {
             if k.eq_ignore_ascii_case("--always-admin") {
                 always_admin = parse_bool_flag(v);
             } else if k.eq_ignore_ascii_case("--context-menu") {
                 context_menu = parse_bool_flag(v);
+            } else if k.eq_ignore_ascii_case("--elevated-delete-list") {
+                elevated_delete_list = Some(PathBuf::from(v.trim().trim_matches('"')));
             }
         } else if !trimmed.starts_with('-') && target_path.is_none() {
             let p = normalize_cli_target_arg(arg);
@@ -73,6 +85,7 @@ where
         apply_setup,
         always_admin,
         context_menu,
+        elevated_delete_list,
     }
 }
 
@@ -114,6 +127,13 @@ fn main() -> eframe::Result<()> {
     // into %APPDATA%\BoughByte\settings.json without opening any GUI window.
     if cli.apply_setup {
         apply_setup_options(&cli);
+        return Ok(());
+    }
+
+    // Silent elevated deletion helper mode invoked via UAC when the user clicks "Allow" on
+    // protected items while running non-elevated. Runs with zero GUI/CMD window.
+    if let Some(ref list_file) = cli.elevated_delete_list {
+        let _ = boughbyte::scanner::run_elevated_delete_list_file(list_file);
         return Ok(());
     }
 
