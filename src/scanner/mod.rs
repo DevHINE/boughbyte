@@ -56,6 +56,75 @@ pub fn resolve_scan_root(root: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+/// Fast UI scan path: skips unused analytics computation and, when `emit_snapshots` is `false`
+/// (e.g. background Resync while cached data is already on screen), bypasses all intermediate
+/// snapshot cloning & `live_children` map overhead for maximum raw hardware speed!
+pub fn scan_path_for_ui<F>(
+    root: &Path,
+    progress: Arc<ScanProgress>,
+    emit_snapshots: bool,
+    on_snapshot: F,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
+    let target = resolve_scan_root(root)?;
+
+    let tree_res = if emit_snapshots {
+        #[cfg(windows)]
+        {
+            if shell::is_elevated() {
+                match mft::try_scan_mft_streaming(&target, Arc::clone(&progress), &on_snapshot) {
+                    Ok(tree) => Ok(tree),
+                    Err(_) if !progress.is_cancelled() => {
+                        progress.files_scanned.store(0, Ordering::Relaxed);
+                        progress.dirs_scanned.store(0, Ordering::Relaxed);
+                        progress.bytes_scanned.store(0, Ordering::Relaxed);
+                        progress.errors_count.store(0, Ordering::Relaxed);
+                        win32::scan_parallel_win32_streaming(
+                            &target,
+                            Arc::clone(&progress),
+                            &on_snapshot,
+                        )
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                win32::scan_parallel_win32_streaming(&target, Arc::clone(&progress), &on_snapshot)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            win32::scan_parallel_win32_streaming(&target, Arc::clone(&progress), &on_snapshot)
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            if shell::is_elevated() {
+                match mft::scan_ntfs_mft(&target, Arc::clone(&progress)) {
+                    Ok(tree) => Ok(tree),
+                    Err(_) if !progress.is_cancelled() => {
+                        progress.files_scanned.store(0, Ordering::Relaxed);
+                        progress.dirs_scanned.store(0, Ordering::Relaxed);
+                        progress.bytes_scanned.store(0, Ordering::Relaxed);
+                        progress.errors_count.store(0, Ordering::Relaxed);
+                        win32::scan_parallel_win32(&target, Arc::clone(&progress))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                win32::scan_parallel_win32(&target, Arc::clone(&progress))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            win32::scan_parallel_win32(&target, Arc::clone(&progress))
+        }
+    };
+
+    finalize_tree_fast(tree_res?, &progress)
+}
+
 /// Scans `root` with live progressive snapshots, automatically using direct NTFS MFT reading
 /// when elevated on a local NTFS volume, and seamlessly falling back to parallel Win32 enumeration.
 ///
@@ -166,6 +235,16 @@ fn merge_drive_tree_refs(
     drive_trees: &[Option<&ScanTree>],
     elapsed_ms: u64,
     is_partial: bool,
+) -> ScanTree {
+    merge_drive_tree_refs_ex(drives, drive_trees, elapsed_ms, is_partial, true)
+}
+
+fn merge_drive_tree_refs_ex(
+    drives: &[DriveInfo],
+    drive_trees: &[Option<&ScanTree>],
+    elapsed_ms: u64,
+    is_partial: bool,
+    with_analytics: bool,
 ) -> ScanTree {
     let mut total_nodes = 1usize;
     let mut drive_total_bytes = 0u64;
@@ -330,10 +409,161 @@ fn merge_drive_tree_refs(
 
     merged.recompute_aggregates();
     merged.sort_children(SortColumn::Allocated, SortDir::Desc);
-    if !is_partial {
+    if !is_partial && with_analytics {
         merged.analytics = analytics::compute_analytics(&merged);
     }
     merged
+}
+
+/// Fast UI multi-disk scan: skips unused analytics and bypasses all intermediate snapshot cloning
+/// & merging when `emit_snapshots == false` (background Resync while cached data is visible).
+pub fn scan_all_disks_for_ui<F>(
+    drives: &[DriveInfo],
+    progress: Arc<ScanProgress>,
+    emit_snapshots: bool,
+    on_snapshot: F,
+) -> Result<ScanTree, String>
+where
+    F: Fn(ScanTree) + Send + Sync,
+{
+    if !emit_snapshots {
+        return scan_all_disks_no_snapshots(drives, progress);
+    }
+    scan_all_disks_streaming_with(
+        drives,
+        progress,
+        on_snapshot,
+        |path, dp, cb| scan_path_for_ui(path, dp, true, cb),
+        90,
+        140,
+        420,
+        false,
+    )
+}
+
+fn scan_all_disks_no_snapshots(
+    drives: &[DriveInfo],
+    progress: Arc<ScanProgress>,
+) -> Result<ScanTree, String> {
+    if drives.is_empty() {
+        let mut empty = ScanTree::new_virtual_root(drives);
+        empty.stats.is_partial = false;
+        progress.mark_done();
+        return Ok(empty);
+    }
+
+    let started = Instant::now();
+    let drive_count = drives.len();
+    let drive_progresses: Vec<Arc<ScanProgress>> =
+        (0..drive_count).map(|_| ScanProgress::new()).collect();
+    let final_trees: Mutex<Vec<Option<ScanTree>>> =
+        Mutex::new((0..drive_count).map(|_| None).collect());
+    let drive_errors: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; drive_count]);
+    let active_workers = AtomicUsize::new(drive_count);
+
+    std::thread::scope(|scope| {
+        for (idx, drive) in drives.iter().enumerate() {
+            let dp = Arc::clone(&drive_progresses[idx]);
+            let master = Arc::clone(&progress);
+            let final_ref = &final_trees;
+            let err_ref = &drive_errors;
+            let active_ref = &active_workers;
+            let drive_path = drive.path.clone();
+
+            scope.spawn(move || {
+                struct Guard<'a>(&'a AtomicUsize);
+                impl Drop for Guard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _g = Guard(active_ref);
+                if master.is_cancelled() {
+                    dp.cancel();
+                    return;
+                }
+                match scan_path_for_ui(&drive_path, Arc::clone(&dp), false, |_| {}) {
+                    Ok(t) => {
+                        if let Ok(mut slots) = final_ref.lock() {
+                            slots[idx] = Some(t);
+                        }
+                    }
+                    Err(e) => {
+                        dp.errors_count.fetch_add(1, Ordering::Relaxed);
+                        dp.mark_done();
+                        if let Ok(mut errs) = err_ref.lock() {
+                            errs[idx] = Some(e);
+                        }
+                    }
+                }
+            });
+        }
+
+        while active_workers.load(Ordering::Acquire) > 0 {
+            if progress.is_cancelled() {
+                for dp in &drive_progresses {
+                    dp.cancel();
+                }
+            }
+            let mut tf = 0u64;
+            let mut td = 0u64;
+            let mut tb = 0u64;
+            let mut te = 0u64;
+            let mut cur = String::new();
+            for dp in &drive_progresses {
+                tf = tf.saturating_add(dp.files_scanned.load(Ordering::Relaxed));
+                td = td.saturating_add(dp.dirs_scanned.load(Ordering::Relaxed));
+                tb = tb.saturating_add(dp.bytes_scanned.load(Ordering::Relaxed));
+                te = te.saturating_add(dp.errors_count.load(Ordering::Relaxed));
+                if cur.is_empty() && !dp.done.load(Ordering::Acquire) {
+                    let p = dp.current_path_string();
+                    if !p.is_empty() {
+                        cur = p;
+                    }
+                }
+            }
+            progress.files_scanned.fetch_max(tf, Ordering::Relaxed);
+            progress.dirs_scanned.fetch_max(td, Ordering::Relaxed);
+            progress.bytes_scanned.fetch_max(tb, Ordering::Relaxed);
+            progress.errors_count.fetch_max(te, Ordering::Relaxed);
+            if !cur.is_empty() {
+                progress.set_current_path(cur);
+            }
+            std::thread::sleep(Duration::from_millis(24));
+        }
+    });
+
+    let trees = final_trees
+        .into_inner()
+        .map_err(|_| "All-disks mutex poisoned".to_string())?;
+    let errs = drive_errors
+        .into_inner()
+        .map_err(|_| "All-disks err mutex poisoned".to_string())?;
+    let failed: Vec<String> = errs.into_iter().flatten().collect();
+    if !trees.iter().any(|t| t.is_some()) {
+        progress.mark_done();
+        if progress.is_cancelled() {
+            return Err("Scan cancelled".to_string());
+        }
+        return Err(if failed.is_empty() {
+            "All drive scans failed".to_string()
+        } else {
+            failed.join("; ")
+        });
+    }
+    let refs: Vec<Option<&ScanTree>> = trees.iter().map(|t| t.as_ref()).collect();
+    let mut merged = merge_drive_tree_refs_ex(
+        drives,
+        &refs,
+        started.elapsed().as_millis() as u64,
+        false,
+        false,
+    );
+    if !failed.is_empty() {
+        merged.stats.error_count = merged.stats.error_count.saturating_add(failed.len() as u64);
+    }
+    progress.mark_done();
+    Ok(merged)
 }
 
 /// Scans ALL provided drives simultaneously in parallel using `std::thread::scope` and
@@ -360,9 +590,11 @@ where
         ALL_DISKS_FIRST_MERGE_MS,
         ALL_DISKS_MIN_MERGE_INTERVAL_MS,
         ALL_DISKS_MAX_MERGE_INTERVAL_MS,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_all_disks_streaming_with<F, S>(
     drives: &[DriveInfo],
     progress: Arc<ScanProgress>,
@@ -371,6 +603,7 @@ fn scan_all_disks_streaming_with<F, S>(
     first_merge_ms: u64,
     min_interval_ms: u64,
     max_interval_ms: u64,
+    with_analytics: bool,
 ) -> Result<ScanTree, String>
 where
     F: Fn(ScanTree) + Send + Sync,
@@ -569,8 +802,13 @@ where
     }
 
     let refs: Vec<Option<&ScanTree>> = final_arcs.iter().map(|t| t.as_deref()).collect();
-    let mut merged =
-        merge_drive_tree_refs(drives, &refs, started.elapsed().as_millis() as u64, false);
+    let mut merged = merge_drive_tree_refs_ex(
+        drives,
+        &refs,
+        started.elapsed().as_millis() as u64,
+        false,
+        with_analytics,
+    );
     if !failed_messages.is_empty() {
         merged.stats.error_count = merged
             .stats
@@ -608,6 +846,14 @@ fn finalize_tree(mut tree: ScanTree, progress: &ScanProgress) -> Result<ScanTree
     tree.recompute_aggregates();
     tree.sort_children(SortColumn::Allocated, SortDir::Desc);
     tree.analytics = analytics::compute_analytics(&tree);
+    progress.mark_done();
+    Ok(tree)
+}
+
+fn finalize_tree_fast(mut tree: ScanTree, progress: &ScanProgress) -> Result<ScanTree, String> {
+    tree.stats.is_partial = false;
+    tree.recompute_aggregates();
+    tree.sort_children(SortColumn::Allocated, SortDir::Desc);
     progress.mark_done();
     Ok(tree)
 }
@@ -978,6 +1224,7 @@ mod tests {
             0,
             0,
             0,
+            true,
         )
         .expect("parallel multi-drive scan succeeded");
 

@@ -11,13 +11,126 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const DEFAULT_FIRST_SNAPSHOT_MS: u64 = 60;
-const DEFAULT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 60;
-const MEDIUM_TREE_SNAPSHOT_INTERVAL_MS: u64 = 120;
-const LARGE_TREE_SNAPSHOT_INTERVAL_MS: u64 = 180;
-const MAX_SNAPSHOT_INTERVAL_MS: u64 = 220;
-const PATH_UPDATE_INTERVAL_MS: u64 = 40;
-const PROGRESS_FLUSH_BATCH_SIZE: u64 = 32;
+const DEFAULT_FIRST_SNAPSHOT_MS: u64 = 75;
+const DEFAULT_MIN_SNAPSHOT_INTERVAL_MS: u64 = 110;
+const MEDIUM_TREE_SNAPSHOT_INTERVAL_MS: u64 = 220;
+const LARGE_TREE_SNAPSHOT_INTERVAL_MS: u64 = 340;
+const MAX_SNAPSHOT_INTERVAL_MS: u64 = 450;
+const PATH_UPDATE_INTERVAL_MS: u64 = 55;
+const PROGRESS_FLUSH_BATCH_SIZE: u64 = 64;
+
+const HOT_MODIFIED_SECS: i64 = 30 * 86_400; // 30 days
+const COLD_MODIFIED_SECS: i64 = 365 * 86_400; // 1 year
+
+/// Priority tier for staged smart syncing:
+/// - Tier 0 (`Hot`): Frequently changing user/active folders & recently modified dirs (synced FIRST)
+/// - Tier 1 (`Standard`): Installed apps, games, and normal folders (synced SECOND)
+/// - Tier 2 (`Cold`): Old untouched folders & massive rarely-changing system/archive trees (synced LAST)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SyncPriorityTier {
+    Hot = 0,
+    Standard = 1,
+    Cold = 2,
+}
+
+impl SyncPriorityTier {
+    fn stage_label(self) -> &'static str {
+        match self {
+            SyncPriorityTier::Hot => "Stage 1/3 • Fast & Active",
+            SyncPriorityTier::Standard => "Stage 2/3 • Apps & Data",
+            SyncPriorityTier::Cold => "Stage 3/3 • System & Archive",
+        }
+    }
+}
+
+/// Classifies a directory into a smart sync priority tier using its name and last-modified time
+/// (zero extra filesystem calls — uses metadata already returned by `FindFirstFileExW`).
+pub(crate) fn classify_dir_sync_tier(
+    name: &str,
+    modified_unix: i64,
+    now_unix: i64,
+) -> SyncPriorityTier {
+    let lower = name.to_ascii_lowercase();
+
+    // Cold/heavy system, cache-monster, and build-artifact directories always sync last so they
+    // never block active user folders from showing up right away.
+    if matches!(
+        lower.as_str(),
+        "windows"
+            | "winsxs"
+            | "system32"
+            | "syswow64"
+            | "servicing"
+            | "assembly"
+            | "installer"
+            | "softwaredistribution"
+            | "$recycle.bin"
+            | "system volume information"
+            | "recovery"
+            | "msocache"
+            | "perflogs"
+            | "windows.old"
+            | "node_modules"
+            | ".git"
+            | "target"
+            | "driverstore"
+            | "winsxs_backup"
+    ) {
+        return SyncPriorityTier::Cold;
+    }
+
+    // Hot active user & frequently changing folders always sync first!
+    if matches!(
+        lower.as_str(),
+        "users"
+            | "desktop"
+            | "downloads"
+            | "documents"
+            | "pictures"
+            | "videos"
+            | "music"
+            | "onedrive"
+            | "saved games"
+            | "temp"
+            | "tmp"
+            | "projects"
+            | "work"
+    ) {
+        return SyncPriorityTier::Hot;
+    }
+
+    // Standard installed programs & games
+    if matches!(
+        lower.as_str(),
+        "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "appdata"
+            | "games"
+            | "steam"
+            | "steamlibrary"
+            | "epic games"
+            | "riot games"
+            | "xboxgames"
+            | "nvidia"
+            | "amd"
+    ) {
+        return SyncPriorityTier::Standard;
+    }
+
+    // Otherwise classify dynamically by recency (frequently updated vs old untouched archive).
+    if modified_unix > 0 && now_unix > modified_unix {
+        let age_secs = now_unix - modified_unix;
+        if age_secs <= HOT_MODIFIED_SECS {
+            return SyncPriorityTier::Hot;
+        }
+        if age_secs >= COLD_MODIFIED_SECS {
+            return SyncPriorityTier::Cold;
+        }
+    }
+
+    SyncPriorityTier::Standard
+}
 
 /// Scans `root` using parallel multi-threaded directory enumeration without intermediate snapshots.
 pub fn scan_parallel_win32(root: &Path, progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
@@ -84,6 +197,7 @@ struct StreamContext<'a> {
     drive_total_bytes: u64,
     drive_free_bytes: u64,
     started: Instant,
+    now_unix: i64,
     progress: Arc<ScanProgress>,
     emit_snapshots: bool,
     min_interval_ms: u64,
@@ -233,6 +347,7 @@ fn scan_parallel_win32_impl(
     let mut initial_nodes = initial_tree.nodes;
     initial_nodes.reserve(16_384);
 
+    let now_unix = chrono::Utc::now().timestamp();
     let ctx = StreamContext {
         arena: Mutex::new(initial_nodes),
         root_path: root.to_path_buf(),
@@ -241,6 +356,7 @@ fn scan_parallel_win32_impl(
         drive_total_bytes,
         drive_free_bytes,
         started,
+        now_unix,
         progress: Arc::clone(&progress),
         emit_snapshots,
         min_interval_ms,
@@ -272,12 +388,12 @@ fn scan_parallel_win32_impl(
         #[cfg(windows)]
         {
             let root_wide = to_long_wide_base(root);
-            scan_dir_live_win32(0, &root_wide, &ctx, true)
+            scan_dir_live_win32(0, &root_wide, &ctx, 0)
         }
 
         #[cfg(not(windows))]
         {
-            scan_dir_live_portable(0, root, &ctx, true)
+            scan_dir_live_portable(0, root, &ctx, 0)
         }
     };
 
@@ -326,8 +442,9 @@ fn scan_dir_live_win32(
     parent_id: NodeId,
     dir_wide: &[u16],
     ctx: &StreamContext<'_>,
-    is_root: bool,
+    depth: u32,
 ) -> Result<(), String> {
+    let is_root = depth == 0;
     use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{
         FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
@@ -388,8 +505,8 @@ fn scan_dir_live_win32(
     let _find_guard = FindHandleGuard(handle);
 
     let mut batch_nodes: Vec<FsNode> = Vec::with_capacity(32);
-    // (index within `batch_nodes`, wide path to recurse into)
-    let mut subdir_paths: Vec<(usize, Vec<u16>)> = Vec::new();
+    // (index within `batch_nodes`, wide path to recurse into, smart priority tier)
+    let mut subdir_paths: Vec<(usize, Vec<u16>, SyncPriorityTier)> = Vec::new();
     let mut local_files = 0u64;
     let mut local_dirs = 0u64;
     let mut local_bytes = 0u64;
@@ -448,11 +565,16 @@ fn scan_dir_live_win32(
                 });
                 // Never traverse into directory junctions/symlinks/mount points (loop & double-count guard).
                 if !is_reparse {
+                    let tier = if depth <= 1 {
+                        classify_dir_sync_tier(&batch_nodes[batch_idx].name, modified, ctx.now_unix)
+                    } else {
+                        SyncPriorityTier::Standard
+                    };
                     let mut child_wide = Vec::with_capacity(base_slash_len + name_len);
                     child_wide.extend_from_slice(dir_wide);
                     child_wide.push(b'\\' as u16);
                     child_wide.extend_from_slice(name_wide);
-                    subdir_paths.push((batch_idx, child_wide));
+                    subdir_paths.push((batch_idx, child_wide, tier));
                 }
             } else {
                 let size =
@@ -550,7 +672,8 @@ fn scan_dir_live_win32(
     }
 
     // Acquire arena lock ONCE for a fast contiguous append; construct recursion list outside the lock.
-    let recurse_targets: Vec<(NodeId, Vec<u16>)> = if !batch_nodes.is_empty() {
+    let mut recurse_targets: Vec<(NodeId, Vec<u16>, SyncPriorityTier)> = if !batch_nodes.is_empty()
+    {
         let base_id = {
             let mut nodes = ctx
                 .arena
@@ -570,7 +693,7 @@ fn scan_dir_live_win32(
 
         subdir_paths
             .into_iter()
-            .map(|(batch_idx, child_wide)| (base_id + batch_idx, child_wide))
+            .map(|(batch_idx, child_wide, tier)| (base_id + batch_idx, child_wide, tier))
             .collect()
     } else {
         Vec::new()
@@ -580,16 +703,62 @@ fn scan_dir_live_win32(
     // or whenever the adaptive streaming interval elapses.
     ctx.maybe_emit_snapshot(is_root && !recurse_targets.is_empty());
 
-    // Fan out subdirectories across rayon's work-stealing pool.
-    if recurse_targets.len() > 1 {
-        recurse_targets
-            .into_par_iter()
-            .for_each(|(child_id, child_wide)| {
-                let _ = scan_dir_live_win32(child_id, &child_wide, ctx, false);
-            });
+    let next_depth = depth.saturating_add(1);
+
+    // At root level (`depth == 0`), run smart staged priority syncing:
+    // Stage 1: Fast/active & recently modified folders -> Stage 2: Apps/Games -> Stage 3: Cold/System.
+    // Every stage finishes completely so the final result is always a 100% comprehensive sync!
+    if depth == 0 && recurse_targets.len() > 1 {
+        let mut hot = Vec::new();
+        let mut standard = Vec::new();
+        let mut cold = Vec::new();
+        for item in recurse_targets {
+            match item.2 {
+                SyncPriorityTier::Hot => hot.push((item.0, item.1)),
+                SyncPriorityTier::Standard => standard.push((item.0, item.1)),
+                SyncPriorityTier::Cold => cold.push((item.0, item.1)),
+            }
+        }
+        let stages = [
+            (SyncPriorityTier::Hot, hot),
+            (SyncPriorityTier::Standard, standard),
+            (SyncPriorityTier::Cold, cold),
+        ];
+        for (tier, targets) in stages {
+            if ctx.progress.is_cancelled() || targets.is_empty() {
+                continue;
+            }
+            ctx.progress.set_current_path(format!(
+                "{} — {}",
+                tier.stage_label(),
+                ctx.root_path.display()
+            ));
+            if targets.len() > 1 {
+                targets.into_par_iter().for_each(|(child_id, child_wide)| {
+                    let _ = scan_dir_live_win32(child_id, &child_wide, ctx, next_depth);
+                });
+            } else {
+                for (child_id, child_wide) in targets {
+                    let _ = scan_dir_live_win32(child_id, &child_wide, ctx, next_depth);
+                }
+            }
+            // Emit a clean live snapshot right as each priority stage completes!
+            ctx.maybe_emit_snapshot(true);
+        }
     } else {
-        for (child_id, child_wide) in recurse_targets {
-            let _ = scan_dir_live_win32(child_id, &child_wide, ctx, false);
+        if depth == 1 && recurse_targets.len() > 1 {
+            recurse_targets.sort_unstable_by_key(|(_, _, tier)| *tier);
+        }
+        if recurse_targets.len() > 1 {
+            recurse_targets
+                .into_par_iter()
+                .for_each(|(child_id, child_wide, _)| {
+                    let _ = scan_dir_live_win32(child_id, &child_wide, ctx, next_depth);
+                });
+        } else {
+            for (child_id, child_wide, _) in recurse_targets {
+                let _ = scan_dir_live_win32(child_id, &child_wide, ctx, next_depth);
+            }
         }
     }
 
@@ -703,8 +872,9 @@ fn scan_dir_live_portable(
     parent_id: NodeId,
     dir_path: &Path,
     ctx: &StreamContext<'_>,
-    is_root: bool,
+    depth: u32,
 ) -> Result<(), String> {
+    let is_root = depth == 0;
     use std::time::UNIX_EPOCH;
 
     if ctx.progress.is_cancelled() {
@@ -859,17 +1029,56 @@ fn scan_dir_live_portable(
 
     ctx.maybe_emit_snapshot(is_root && !recurse_targets.is_empty());
 
+    let next_depth = depth.saturating_add(1);
     if recurse_targets.len() > 1 {
         recurse_targets
             .into_par_iter()
             .for_each(|(child_id, child_path)| {
-                let _ = scan_dir_live_portable(child_id, &child_path, ctx, false);
+                let _ = scan_dir_live_portable(child_id, &child_path, ctx, next_depth);
             });
     } else {
         for (child_id, child_path) in recurse_targets {
-            let _ = scan_dir_live_portable(child_id, &child_path, ctx, false);
+            let _ = scan_dir_live_portable(child_id, &child_path, ctx, next_depth);
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_sync_tier_prioritizes_active_user_and_recent_dirs_before_cold_system() {
+        let now = 1_800_000_000_i64;
+        assert_eq!(
+            classify_dir_sync_tier("Users", now - 900_000_000, now),
+            SyncPriorityTier::Hot
+        );
+        assert_eq!(
+            classify_dir_sync_tier("Downloads", now - 900_000_000, now),
+            SyncPriorityTier::Hot
+        );
+        assert_eq!(
+            classify_dir_sync_tier("MyRecentProject", now - 3 * 86_400, now),
+            SyncPriorityTier::Hot
+        );
+        assert_eq!(
+            classify_dir_sync_tier("Program Files", now - 200 * 86_400, now),
+            SyncPriorityTier::Standard
+        );
+        assert_eq!(
+            classify_dir_sync_tier("Windows", now - 10, now),
+            SyncPriorityTier::Cold
+        );
+        assert_eq!(
+            classify_dir_sync_tier("WinSxS", now - 10, now),
+            SyncPriorityTier::Cold
+        );
+        assert_eq!(
+            classify_dir_sync_tier("OldArchive2020", now - 600 * 86_400, now),
+            SyncPriorityTier::Cold
+        );
+    }
 }

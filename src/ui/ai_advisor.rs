@@ -10,8 +10,7 @@ use boughbyte::ai::{
 };
 use boughbyte::model::{NodeId, SizeUnit, format_bytes};
 use egui::{
-    Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, StrokeKind, Ui,
-    Vec2,
+    Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
 };
 use std::path::PathBuf;
 
@@ -23,33 +22,23 @@ pub enum AiSubTab {
     Chat,
 }
 
-/// 5 crystal-clear filters (no clutter).
+/// Ultra-simple 3-filter bar (All | Safe | Unused) — zero visual clutter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuditFilter {
     #[default]
     All,
     Safe,
     Unused,
-    Games,
-    Drivers,
 }
 
 impl AuditFilter {
-    pub const ALL: [AuditFilter; 5] = [
-        AuditFilter::All,
-        AuditFilter::Safe,
-        AuditFilter::Unused,
-        AuditFilter::Games,
-        AuditFilter::Drivers,
-    ];
+    pub const ALL: [AuditFilter; 3] = [AuditFilter::All, AuditFilter::Safe, AuditFilter::Unused];
 
     pub fn text_key(self) -> TextKey {
         match self {
             AuditFilter::All => TextKey::AiFilterAll,
             AuditFilter::Safe => TextKey::AiFilterSafe,
             AuditFilter::Unused => TextKey::AiFilterUnused,
-            AuditFilter::Games => TextKey::AiFilterGames,
-            AuditFilter::Drivers => TextKey::AiFilterDrivers,
         }
     }
 
@@ -63,10 +52,9 @@ impl AuditFilter {
                     | FindingCategory::InstallerArchive
                     | FindingCategory::OrphanLeftover
                     | FindingCategory::AppDataLeftover
+                    | FindingCategory::GameMedia
                     | FindingCategory::AiWeightsVm
             ),
-            AuditFilter::Games => f.category == FindingCategory::GameMedia,
-            AuditFilter::Drivers => f.category == FindingCategory::DriverLeftover,
         }
     }
 }
@@ -306,60 +294,21 @@ impl AiAdvisorState {
             return action;
         }
 
-        let (safe_bytes, caution_bytes, total_count) = if let Some(ref rep) = self.report {
-            (
-                rep.total_safe_bytes(),
-                rep.total_caution_bytes(),
-                rep.findings.len(),
-            )
+        let (safe_bytes, total_count) = if let Some(ref rep) = self.report {
+            (rep.total_safe_bytes(), rep.findings.len())
         } else {
-            (0, 0, 0)
+            (0, 0)
         };
 
+        // Single clean minimal top strip: [All | Safe | Unused]  ...  [Deep AI Scan]
         Frame::NONE
             .fill(palette.bg_subbar)
-            .inner_margin(Margin::symmetric(10, 8))
+            .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-
-                // Simple Clean Row: Safe / Review numbers + Deep AI Scan button
                 let is_busy = self.busy_label.is_some();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                    metric_chip(
-                        ui,
-                        tr(lang, TextKey::AiSafeToFree).as_ref(),
-                        &format_bytes(safe_bytes, size_unit),
-                        palette.success,
-                        palette,
-                    );
-                    metric_chip(
-                        ui,
-                        tr(lang, TextKey::AiUnusedReview).as_ref(),
-                        &format_bytes(caution_bytes, size_unit),
-                        palette.warning,
-                        palette,
-                    );
-
-                    let deep_btn = egui::Button::new(
-                        RichText::new(tr(lang, TextKey::AiDeepAnalysis).as_ref())
-                            .strong()
-                            .size(11.8)
-                            .color(palette.accent_btn_fg),
-                    )
-                    .fill(palette.accent_btn_bg)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(0.0, 25.0));
-                    if ui.add_enabled(!is_busy && !is_scanning, deep_btn).clicked() {
-                        action = AiAdvisorAction::RunDeepAiAudit;
-                    }
-                });
-
-                // 5 Clean Filter Chips
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for f in AuditFilter::ALL {
                         let active = self.filter == f;
                         let lbl = tr(lang, f.text_key());
@@ -367,7 +316,36 @@ impl AiAdvisorState {
                             self.filter = f;
                         }
                     }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let deep_btn = egui::Button::new(
+                            RichText::new(tr(lang, TextKey::AiDeepAnalysis).as_ref())
+                                .strong()
+                                .size(11.3)
+                                .color(palette.accent_btn_fg),
+                        )
+                        .fill(palette.accent_btn_bg)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(0.0, 23.0));
+                        if ui.add_enabled(!is_busy && !is_scanning, deep_btn).clicked() {
+                            action = AiAdvisorAction::RunDeepAiAudit;
+                        }
+                    });
                 });
+
+                if safe_bytes > 0 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr(lang, TextKey::AiSafeToFree),
+                            format_bytes(safe_bytes, size_unit)
+                        ))
+                        .size(11.0)
+                        .color(palette.success),
+                    );
+                }
             });
 
         let (div, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -554,12 +532,8 @@ impl AiAdvisorState {
                                         "وش أقدر أحذف الآن بأمان بدون تأثير على جهازي؟ أعطني قائمة مختصرة بأكبر المساحات.",
                                     ),
                                     (
-                                        "الألعاب والبرامج غير المستخدمة",
+                                        "الألعاب والبرامج القديمة",
                                         "وش أكبر الألعاب والبرامج غير المستخدمة وبقايا البرامج المحذوفة؟",
-                                    ),
-                                    (
-                                        "فحص الدرايفرات وملفات النظام",
-                                        "افحص الدرايفرات وAppData ووضح لي وش الآمن ووش المرتبط أو المحمي.",
                                     ),
                                 ]
                             } else {
@@ -569,12 +543,8 @@ impl AiAdvisorState {
                                         "What are the biggest files or folders I can safely delete right now with zero impact?",
                                     ),
                                     (
-                                        "Find unused games & app leftovers",
+                                        "Find unused games & leftovers",
                                         "List my biggest unused games, uninstalled app leftovers, and any linked saves.",
-                                    ),
-                                    (
-                                        "Check drivers & heavy AppData",
-                                        "Check my driver folders and heavy AppData folders — what is safe vs linked or protected?",
                                     ),
                                 ]
                             };
@@ -1289,23 +1259,28 @@ fn draw_finding_card(
 ) -> CardAction {
     let mut act = CardAction::None;
 
-    let (safety_col, safety_bg, safety_key) = match finding.safety {
-        SafetyLevel::Safe => (
-            palette.success,
-            palette.success.gamma_multiply(0.16),
-            TextKey::SafetySafe,
-        ),
-        SafetyLevel::Caution => (
-            palette.warning,
-            palette.warning.gamma_multiply(0.16),
-            TextKey::SafetyReview,
-        ),
-        SafetyLevel::DoNotDelete => (
-            palette.danger,
-            palette.danger.gamma_multiply(0.16),
-            TextKey::SafetyProtected,
-        ),
+    let (safety_col, safety_key) = match finding.safety {
+        SafetyLevel::Safe => (palette.success, TextKey::SafetySafe),
+        SafetyLevel::Caution => (palette.warning, TextKey::SafetyReview),
+        SafetyLevel::DoNotDelete => (palette.danger, TextKey::SafetyProtected),
     };
+
+    // Rich hover details kept cleanly out of the way so cards stay minimal and scannable.
+    let mut hover_details = format!("{}\n{}", finding.path.display(), finding.reason);
+    if !finding.impact.is_empty() {
+        hover_details.push_str(&format!("\nImpact: {}", finding.impact));
+    }
+    if let Some(d) = finding.days_unused
+        && d >= 30
+    {
+        hover_details.push_str(&format!("\nUnused: {}", format_age_human(d, false)));
+    }
+    if !finding.related_paths.is_empty() {
+        hover_details.push_str("\nLinked:");
+        for rp in &finding.related_paths {
+            hover_details.push_str(&format!("\n • {rp}"));
+        }
+    }
 
     Frame::NONE
         .fill(palette.bg_elevated)
@@ -1318,32 +1293,41 @@ fn draw_finding_card(
             },
         ))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(9))
+        .inner_margin(Margin::symmetric(9, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
+            // ── Row 1: Checkbox (if safe) + Colored Status Dot + Clean Name + Size ──
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if finding.safety == SafetyLevel::Safe && finding.node_id.is_some() {
                     ui.checkbox(&mut finding.selected_for_clean, "");
                 }
 
-                badge_pill(ui, tr(lang, safety_key).as_ref(), safety_col, safety_bg);
+                let (dot_rect, dot_resp) =
+                    ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.6, safety_col);
+                dot_resp.on_hover_text(tr(lang, safety_key).as_ref());
 
-                let status_lbl = finding
-                    .app_status
-                    .as_deref()
-                    .unwrap_or_else(|| finding.category.label());
-                let shaped_status = shape_for_display(status_lbl);
-                badge_pill(
-                    ui,
-                    shaped_status.as_ref(),
-                    palette.text_secondary,
-                    palette.bg_badge,
-                );
-
-                if finding.source == FindingSource::AiModel {
-                    badge_pill(ui, "AI", palette.accent, palette.accent_soft);
+                let short_title = truncate_middle(&finding.title, 34);
+                let shaped_title = shape_for_display(&short_title);
+                let title_resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(shaped_title.as_ref())
+                                .strong()
+                                .size(12.2)
+                                .color(palette.text_primary),
+                        )
+                        .truncate()
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text(&hover_details);
+                if title_resp.clicked()
+                    && let Some(nid) = finding.node_id
+                {
+                    act = CardAction::Locate(nid);
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1359,109 +1343,25 @@ fn draw_finding_card(
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(3.0);
 
-            let shaped_title = shape_multiline_for_display(&finding.title, max_cols);
-            ui.label(
-                RichText::new(shaped_title.as_ref())
-                    .strong()
-                    .size(12.2)
-                    .color(palette.text_primary),
-            );
-
-            let path_str = finding.path.to_string_lossy();
-            let trunc_path = truncate_middle(&path_str, 58);
-            let shaped_path = shape_for_display(&trunc_path);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new(shaped_path.as_ref())
-                        .monospace()
-                        .size(10.4)
-                        .color(palette.text_muted),
+            // ── Row 2: Compact 1-Line Reason (Hover for Full Details) + Clean Actions ──
+            let concise_reason = truncate_middle(&finding.reason, max_cols.min(72));
+            let shaped_reason = shape_for_display(&concise_reason);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(shaped_reason.as_ref())
+                        .size(11.1)
+                        .color(palette.text_secondary),
                 )
-                .on_hover_text(path_str.as_ref());
-                if let Some(d) = finding.days_unused
-                    && d >= 30
-                {
-                    let age = format_age_human(d, lang.is_rtl());
-                    let shaped_age = shape_for_display(&age);
-                    ui.label(
-                        RichText::new(format!("• {}", shaped_age.as_ref()))
-                            .size(10.4)
-                            .color(palette.warning),
-                    );
-                }
-            });
+                .truncate(),
+            )
+            .on_hover_text(&hover_details);
 
-            ui.add_space(4.0);
-
-            let shaped_reason = shape_multiline_for_display(&finding.reason, max_cols);
-            ui.label(
-                RichText::new(shaped_reason.as_ref())
-                    .size(11.4)
-                    .color(palette.text_secondary),
-            );
-
-            if !finding.impact.is_empty() {
-                ui.add_space(3.0);
-                let impact_line = format!(
-                    "{} {}",
-                    crate::ui::i18n::raw_str(lang, TextKey::AiImpact),
-                    finding.impact
-                );
-                let shaped_impact = shape_multiline_for_display(&impact_line, max_cols);
-                ui.label(
-                    RichText::new(shaped_impact.as_ref())
-                        .size(10.9)
-                        .color(match finding.safety {
-                            SafetyLevel::Safe => palette.success,
-                            SafetyLevel::Caution => palette.warning,
-                            SafetyLevel::DoNotDelete => palette.danger,
-                        }),
-                );
-            }
-
-            if !finding.related_paths.is_empty() {
-                ui.add_space(4.0);
-                Frame::NONE
-                    .fill(palette.bg_panel)
-                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(7, 4))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(tr(lang, TextKey::AiLinkedWith).as_ref())
-                                .strong()
-                                .size(10.3)
-                                .color(palette.accent),
-                        );
-                        for rp in &finding.related_paths {
-                            let trunc = truncate_middle(rp, 56);
-                            ui.label(
-                                RichText::new(format!("• {trunc}"))
-                                    .monospace()
-                                    .size(10.1)
-                                    .color(palette.text_muted),
-                            );
-                        }
-                    });
-            }
-
-            ui.add_space(6.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 5.0;
                 if let Some(nid) = finding.node_id {
-                    if small_action_btn(
-                        ui,
-                        tr(lang, TextKey::AiLocate).as_ref(),
-                        palette.text_primary,
-                        palette.bg_panel,
-                        palette,
-                    ) {
-                        act = CardAction::Locate(nid);
-                    }
                     if finding.safety != SafetyLevel::DoNotDelete
                         && small_action_btn(
                             ui,
@@ -1477,26 +1377,40 @@ fn draw_finding_card(
                     {
                         act = CardAction::Recycle(nid);
                     }
+                    if small_action_btn(
+                        ui,
+                        tr(lang, TextKey::AiLocate).as_ref(),
+                        palette.text_secondary,
+                        palette.bg_panel,
+                        palette,
+                    ) {
+                        act = CardAction::Locate(nid);
+                    }
                 }
-                if small_action_btn(
-                    ui,
-                    tr(lang, TextKey::AiAsk).as_ref(),
-                    palette.text_secondary,
-                    palette.bg_panel,
-                    palette,
-                ) {
+                if finding.safety == SafetyLevel::DoNotDelete
+                    && small_action_btn(
+                        ui,
+                        tr(lang, TextKey::AiAsk).as_ref(),
+                        palette.text_secondary,
+                        palette.bg_panel,
+                        palette,
+                    )
+                {
                     let q = if lang == AppLanguage::Ar {
-                        format!(
-                            "ما هو {} وهل هو مرتبط ببرامج أو ألعاب أخرى، وما تأثير حذفه؟",
-                            finding.path.display()
-                        )
+                        format!("ما هو {} وما تأثير حذفه؟", finding.path.display())
                     } else {
                         format!(
-                            "What is {}, is it linked to any apps/games/drivers, and what happens if I delete it?",
+                            "What is {} and why is it protected?",
                             finding.path.display()
                         )
                     };
                     act = CardAction::AskAi(q);
+                }
+
+                if finding.source == FindingSource::AiModel {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("AI").strong().size(9.8).color(palette.accent));
+                    });
                 }
             });
         });
@@ -1559,44 +1473,4 @@ fn small_action_btn(ui: &mut Ui, label: &str, fg: Color32, bg: Color32, palette:
         .corner_radius(CornerRadius::same(5))
         .min_size(Vec2::new(0.0, 22.0));
     ui.add(btn).clicked()
-}
-
-fn badge_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
-    let font = egui::FontId::proportional(9.8);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let size = Vec2::new(galley.size().x + 10.0, 17.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0_f32, fg.gamma_multiply(0.35)),
-        StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        egui::Pos2::new(rect.left() + 5.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
-    );
-}
-
-fn metric_chip(ui: &mut Ui, label: &str, value: &str, value_col: Color32, palette: &Palette) {
-    Frame::NONE
-        .fill(palette.bg_panel)
-        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new(label).size(10.6).color(palette.text_muted));
-                ui.label(
-                    RichText::new(value)
-                        .strong()
-                        .monospace()
-                        .size(11.2)
-                        .color(value_col),
-                );
-            });
-        });
 }

@@ -347,35 +347,28 @@ fn is_drive_root_path(p: &Path) -> bool {
 enum ScanEvent {
     CachedLoaded {
         generation: u64,
-        tree: ScanTree,
+        tree: Arc<ScanTree>,
         sorted_by: (SortColumn, SortDir),
-        baseline: Option<ScanBaseline>,
         has_checkpoints: bool,
     },
     Snapshot {
         generation: u64,
-        tree: ScanTree,
+        tree: Arc<ScanTree>,
         sorted_by: (SortColumn, SortDir),
     },
     UsnSyncFinished {
         generation: u64,
-        tree: Option<ScanTree>,
+        tree: Option<Arc<ScanTree>>,
         sorted_by: (SortColumn, SortDir),
-        baseline: Option<ScanBaseline>,
         outcome: SyncOutcome,
-        drives: Vec<DriveInfo>,
-        cache_bytes: u64,
     },
     FallbackToFullScan {
         generation: u64,
     },
     Finished {
         generation: u64,
-        result: Result<ScanTree, String>,
+        result: Result<Arc<ScanTree>, String>,
         sorted_by: (SortColumn, SortDir),
-        baseline: Option<ScanBaseline>,
-        drives: Vec<DriveInfo>,
-        cache_bytes: u64,
     },
 }
 
@@ -603,6 +596,7 @@ pub struct BoughByteApp {
     fonts_rx: Option<Receiver<egui::FontDefinitions>>,
     local_audit_rx: Option<Receiver<(u64, SmartAuditReport)>>,
     baseline_rx: Option<Receiver<ScanBaseline>>,
+    cache_bytes_rx: Option<Receiver<u64>>,
     sort_rx: Option<Receiver<(u64, ScanTree)>>,
     drives_refresh_rx: Option<Receiver<Vec<DriveInfo>>>,
     cache_status: CacheStatus,
@@ -712,6 +706,7 @@ impl BoughByteApp {
             fonts_rx: Some(fonts_rx),
             local_audit_rx: None,
             baseline_rx: None,
+            cache_bytes_rx: None,
             sort_rx: None,
             drives_refresh_rx: None,
             cache_status: CacheStatus::None,
@@ -992,9 +987,11 @@ impl BoughByteApp {
                 Ok(next) => {
                     self.baseline_rx = None;
                     if self.current_target_key().as_deref() == Some(next.target_key.as_str()) {
+                        let had_prev = self.baseline.is_some();
                         drop_baseline_async(self.baseline.replace(next));
-                        self.baseline_user_mutated = false;
-                        self.show_toast("Before/After baseline reset.", false);
+                        if had_prev {
+                            self.baseline_user_mutated = false;
+                        }
                     } else {
                         drop_baseline_async(Some(next));
                     }
@@ -1002,6 +999,19 @@ impl BoughByteApp {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.baseline_rx = None;
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.cache_bytes_rx {
+            match rx.try_recv() {
+                Ok(bytes) => {
+                    self.cache_bytes_rx = None;
+                    self.cached_cache_bytes = bytes;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.cache_bytes_rx = None;
                 }
             }
         }
@@ -1058,11 +1068,12 @@ impl BoughByteApp {
 
     fn load_cached_tree_into_ui(
         &mut self,
-        mut cached_tree: ScanTree,
+        mut cached_tree: Arc<ScanTree>,
         sorted_by: (SortColumn, SortDir),
     ) {
         if sorted_by != (self.tree_view.sort_col, self.tree_view.sort_dir) {
-            cached_tree.sort_children(self.tree_view.sort_col, self.tree_view.sort_dir);
+            Arc::make_mut(&mut cached_tree)
+                .sort_children(self.tree_view.sort_col, self.tree_view.sort_dir);
         }
         self.tree_view.reset_for_tree(&cached_tree);
 
@@ -1080,11 +1091,39 @@ impl BoughByteApp {
             self.pending_select_path = None;
         }
 
-        cached_tree.stats.is_partial = false;
-        let old = self.tree.replace(Arc::new(cached_tree));
+        if cached_tree.stats.is_partial {
+            Arc::make_mut(&mut cached_tree).stats.is_partial = false;
+        }
+        let old = self.tree.replace(cached_tree);
         drop_tree_async(old);
         self.tree_gen = self.tree_gen.wrapping_add(1);
         self.tree_view.mark_dirty();
+    }
+
+    fn spawn_async_baseline_if_needed(&mut self, allow_replace_unmutated: bool) {
+        let Some(target_key) = self.current_target_key() else {
+            return;
+        };
+        let has_matching = self
+            .baseline
+            .as_ref()
+            .is_some_and(|b| b.target_key == target_key);
+        if has_matching && (!allow_replace_unmutated || self.baseline_user_mutated) {
+            return;
+        }
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        if tree.stats.is_partial {
+            return;
+        }
+        let tree_arc = Arc::clone(tree);
+        let (tx, rx) = mpsc::channel();
+        self.baseline_rx = Some(rx);
+        std::thread::spawn(move || {
+            let base = ScanBaseline::capture(target_key, &tree_arc);
+            let _ = tx.send(base);
+        });
     }
 
     /// Starts scanning a CLI or user-picked target:
@@ -1163,13 +1202,10 @@ impl BoughByteApp {
         let save_cache = self.settings.enable_scan_cache;
         let has_complete_tree_on_screen =
             same_root && self.tree.as_ref().is_some_and(|t| !t.stats.is_partial);
-        let needs_baseline = self
-            .baseline
-            .as_ref()
-            .is_none_or(|b| b.target_key != cache_key);
         let sort_col = self.tree_view.sort_col;
         let sort_dir = self.tree_view.sort_dir;
         let sorted_by = (sort_col, sort_dir);
+        let is_default_sort = sort_col == SortColumn::Allocated && sort_dir == SortDir::Desc;
 
         let progress = ScanProgress::new();
         let progress_thread = Arc::clone(&progress);
@@ -1178,80 +1214,78 @@ impl BoughByteApp {
         let cached_drives = self.drives.clone();
         let (tx, rx) = mpsc::channel();
         let tx_snap = tx.clone();
+        let (cache_bytes_tx, cache_bytes_rx) = mpsc::channel();
+        self.cache_bytes_rx = Some(cache_bytes_rx);
 
         std::thread::spawn(move || {
-            let mut want_baseline = needs_baseline;
             let mut drives_thread = cached_drives;
             let mut suppress_partial_snapshots = has_complete_tree_on_screen;
 
             if !force_full_scan
                 && save_cache
                 && !progress_thread.is_cancelled()
-                && let Some(mut cached) = cache::load_cached_scan(&cache_key)
+                && let Some(mut cached) = cache::load_cached_scan_fast(&cache_key)
                 && cached.tree.is_virtual_root
             {
                 if progress_thread.is_cancelled() {
                     return;
                 }
-                cached.tree.sort_children(sort_col, sort_dir);
-                let base =
-                    want_baseline.then(|| ScanBaseline::capture(cache_key.clone(), &cached.tree));
+                if !is_default_sort {
+                    cached.tree.sort_children(sort_col, sort_dir);
+                }
                 let has_checkpoints = !cached.checkpoints.is_empty();
+                let cached_arc = Arc::new(cached.tree);
 
                 if has_checkpoints {
-                    let mut delta_tree = cached.tree.clone();
                     let checkpoints = cached.checkpoints;
                     let _ = tx.send(ScanEvent::CachedLoaded {
                         generation,
-                        tree: cached.tree,
+                        tree: Arc::clone(&cached_arc),
                         sorted_by,
-                        baseline: base,
                         has_checkpoints: true,
                     });
                     suppress_partial_snapshots = true;
                     if progress_thread.is_cancelled() {
                         return;
                     }
-                    if let Some((new_cps, outcome)) =
-                        cache::try_apply_drive_usn_delta(&mut delta_tree, &checkpoints, true)
+                    // Zero-clone USN check across all drives in parallel!
+                    if let Some((patched_opt, new_cps, outcome)) =
+                        cache::try_sync_arc_tree_usn(&cached_arc, &checkpoints, true)
                     {
                         if progress_thread.is_cancelled() {
                             return;
                         }
-                        let _ = cache::save_cached_scan(&cache_key, &delta_tree, &new_cps);
-                        let (tree_out, patched_base) =
-                            if matches!(outcome, SyncOutcome::DeltaPatched { .. }) {
+                        let (tree_out, save_arc) = if let Some(mut delta_tree) = patched_opt {
+                            if !is_default_sort {
                                 delta_tree.sort_children(sort_col, sort_dir);
-                                let b = want_baseline
-                                    .then(|| ScanBaseline::capture(cache_key.clone(), &delta_tree));
-                                (Some(delta_tree), b)
-                            } else {
-                                (None, None)
-                            };
-                        let fresh_drives = scanner::list_drives();
-                        let cache_bytes = cache::cache_total_bytes();
+                            }
+                            let arc = Arc::new(delta_tree);
+                            (Some(Arc::clone(&arc)), Some(arc))
+                        } else {
+                            (None, None)
+                        };
                         let _ = tx.send(ScanEvent::UsnSyncFinished {
                             generation,
                             tree: tree_out,
                             sorted_by,
-                            baseline: patched_base,
                             outcome,
-                            drives: fresh_drives,
-                            cache_bytes,
                         });
+                        // Save updated cache strictly AFTER notifying UI so sync finishes instantly!
+                        if let Some(arc_to_save) = save_arc {
+                            let _ = cache::save_cached_scan(&cache_key, &arc_to_save, &new_cps);
+                            let _ = cache_bytes_tx.send(cache::cache_total_bytes());
+                        }
                         return;
                     }
                     let _ = tx.send(ScanEvent::FallbackToFullScan { generation });
                 } else {
                     let _ = tx.send(ScanEvent::CachedLoaded {
                         generation,
-                        tree: cached.tree,
+                        tree: cached_arc,
                         sorted_by,
-                        baseline: base,
                         has_checkpoints: false,
                     });
                     suppress_partial_snapshots = true;
-                    want_baseline = false;
                 }
             }
 
@@ -1270,17 +1304,21 @@ impl BoughByteApp {
             } else {
                 Vec::new()
             };
-            let res = scanner::scan_all_disks_streaming(
+            let emit_snapshots = !suppress_partial_snapshots;
+            let res = scanner::scan_all_disks_for_ui(
                 &drives_thread,
                 progress_thread,
+                emit_snapshots,
                 move |mut snap| {
-                    if progress_snap.is_cancelled() || suppress_partial_snapshots {
+                    if progress_snap.is_cancelled() {
                         return;
                     }
-                    snap.sort_children(sort_col, sort_dir);
+                    if !is_default_sort {
+                        snap.sort_children(sort_col, sort_dir);
+                    }
                     let _ = tx_snap.send(ScanEvent::Snapshot {
                         generation,
-                        tree: snap,
+                        tree: Arc::new(snap),
                         sorted_by,
                     });
                 },
@@ -1290,31 +1328,26 @@ impl BoughByteApp {
             }
             match res {
                 Ok(mut final_tree) => {
-                    if save_cache {
-                        let _ = cache::save_cached_scan(&cache_key, &final_tree, &pre_cps);
+                    if !is_default_sort {
+                        final_tree.sort_children(sort_col, sort_dir);
                     }
-                    final_tree.sort_children(sort_col, sort_dir);
-                    let base = want_baseline
-                        .then(|| ScanBaseline::capture(cache_key.clone(), &final_tree));
-                    let fresh_drives = scanner::list_drives();
-                    let cache_bytes = cache::cache_total_bytes();
+                    let final_arc = Arc::new(final_tree);
                     let _ = tx.send(ScanEvent::Finished {
                         generation,
-                        result: Ok(final_tree),
+                        result: Ok(Arc::clone(&final_arc)),
                         sorted_by,
-                        baseline: base,
-                        drives: fresh_drives,
-                        cache_bytes,
                     });
+                    // Persist binary cache asynchronously AFTER UI already displays finished result!
+                    if save_cache {
+                        let _ = cache::save_cached_scan(&cache_key, &final_arc, &pre_cps);
+                        let _ = cache_bytes_tx.send(cache::cache_total_bytes());
+                    }
                 }
                 Err(err) => {
                     let _ = tx.send(ScanEvent::Finished {
                         generation,
                         result: Err(err),
                         sorted_by,
-                        baseline: None,
-                        drives: Vec::new(),
-                        cache_bytes: 0,
                     });
                 }
             }
@@ -1408,13 +1441,10 @@ impl BoughByteApp {
         let save_cache = self.settings.enable_scan_cache;
         let has_complete_tree_on_screen =
             same_root && self.tree.as_ref().is_some_and(|t| !t.stats.is_partial);
-        let needs_baseline = self
-            .baseline
-            .as_ref()
-            .is_none_or(|b| b.target_key != cache_key);
         let sort_col = self.tree_view.sort_col;
         let sort_dir = self.tree_view.sort_dir;
         let sorted_by = (sort_col, sort_dir);
+        let is_default_sort = sort_col == SortColumn::Allocated && sort_dir == SortDir::Desc;
 
         let progress = ScanProgress::new();
         let progress_thread = Arc::clone(&progress);
@@ -1422,79 +1452,76 @@ impl BoughByteApp {
         let progress_check = Arc::clone(&progress);
         let (tx, rx) = mpsc::channel();
         let tx_snap = tx.clone();
+        let (cache_bytes_tx, cache_bytes_rx) = mpsc::channel();
+        self.cache_bytes_rx = Some(cache_bytes_rx);
 
         std::thread::spawn(move || {
-            let mut want_baseline = needs_baseline;
             let mut suppress_partial_snapshots = has_complete_tree_on_screen;
 
             if !force_full_scan
                 && save_cache
                 && !progress_thread.is_cancelled()
-                && let Some(mut cached) = cache::load_cached_scan(&cache_key)
+                && let Some(mut cached) = cache::load_cached_scan_fast(&cache_key)
                 && !cached.tree.is_virtual_root
             {
                 if progress_thread.is_cancelled() {
                     return;
                 }
-                cached.tree.sort_children(sort_col, sort_dir);
-                let base =
-                    want_baseline.then(|| ScanBaseline::capture(cache_key.clone(), &cached.tree));
+                if !is_default_sort {
+                    cached.tree.sort_children(sort_col, sort_dir);
+                }
                 let has_checkpoints = !cached.checkpoints.is_empty();
+                let cached_arc = Arc::new(cached.tree);
 
                 if has_checkpoints {
-                    let mut delta_tree = cached.tree.clone();
                     let checkpoints = cached.checkpoints;
                     let _ = tx.send(ScanEvent::CachedLoaded {
                         generation,
-                        tree: cached.tree,
+                        tree: Arc::clone(&cached_arc),
                         sorted_by,
-                        baseline: base,
                         has_checkpoints: true,
                     });
                     suppress_partial_snapshots = true;
                     if progress_thread.is_cancelled() {
                         return;
                     }
-                    if let Some((new_cps, outcome)) =
-                        cache::try_apply_drive_usn_delta(&mut delta_tree, &checkpoints, false)
+                    // Zero-clone USN check!
+                    if let Some((patched_opt, new_cps, outcome)) =
+                        cache::try_sync_arc_tree_usn(&cached_arc, &checkpoints, false)
                     {
                         if progress_thread.is_cancelled() {
                             return;
                         }
-                        let _ = cache::save_cached_scan(&cache_key, &delta_tree, &new_cps);
-                        let (tree_out, patched_base) =
-                            if matches!(outcome, SyncOutcome::DeltaPatched { .. }) {
+                        let (tree_out, save_arc) = if let Some(mut delta_tree) = patched_opt {
+                            if !is_default_sort {
                                 delta_tree.sort_children(sort_col, sort_dir);
-                                let b = want_baseline
-                                    .then(|| ScanBaseline::capture(cache_key.clone(), &delta_tree));
-                                (Some(delta_tree), b)
-                            } else {
-                                (None, None)
-                            };
-                        let fresh_drives = scanner::list_drives();
-                        let cache_bytes = cache::cache_total_bytes();
+                            }
+                            let arc = Arc::new(delta_tree);
+                            (Some(Arc::clone(&arc)), Some(arc))
+                        } else {
+                            (None, None)
+                        };
                         let _ = tx.send(ScanEvent::UsnSyncFinished {
                             generation,
                             tree: tree_out,
                             sorted_by,
-                            baseline: patched_base,
                             outcome,
-                            drives: fresh_drives,
-                            cache_bytes,
                         });
+                        if let Some(arc_to_save) = save_arc {
+                            let _ = cache::save_cached_scan(&cache_key, &arc_to_save, &new_cps);
+                            let _ = cache_bytes_tx.send(cache::cache_total_bytes());
+                        }
                         return;
                     }
                     let _ = tx.send(ScanEvent::FallbackToFullScan { generation });
                 } else {
                     let _ = tx.send(ScanEvent::CachedLoaded {
                         generation,
-                        tree: cached.tree,
+                        tree: cached_arc,
                         sorted_by,
-                        baseline: base,
                         has_checkpoints: false,
                     });
                     suppress_partial_snapshots = true;
-                    want_baseline = false;
                 }
             }
 
@@ -1509,47 +1536,49 @@ impl BoughByteApp {
             } else {
                 Vec::new()
             };
-            let res = scanner::scan_path_streaming(&scan_root, progress_thread, move |mut snap| {
-                if progress_snap.is_cancelled() || suppress_partial_snapshots {
-                    return;
-                }
-                snap.sort_children(sort_col, sort_dir);
-                let _ = tx_snap.send(ScanEvent::Snapshot {
-                    generation,
-                    tree: snap,
-                    sorted_by,
-                });
-            });
+            let emit_snapshots = !suppress_partial_snapshots;
+            let res = scanner::scan_path_for_ui(
+                &scan_root,
+                progress_thread,
+                emit_snapshots,
+                move |mut snap| {
+                    if progress_snap.is_cancelled() {
+                        return;
+                    }
+                    if !is_default_sort {
+                        snap.sort_children(sort_col, sort_dir);
+                    }
+                    let _ = tx_snap.send(ScanEvent::Snapshot {
+                        generation,
+                        tree: Arc::new(snap),
+                        sorted_by,
+                    });
+                },
+            );
             if progress_check.is_cancelled() {
                 return;
             }
             match res {
                 Ok(mut final_tree) => {
-                    if save_cache {
-                        let _ = cache::save_cached_scan(&cache_key, &final_tree, &pre_cps);
+                    if !is_default_sort {
+                        final_tree.sort_children(sort_col, sort_dir);
                     }
-                    final_tree.sort_children(sort_col, sort_dir);
-                    let base = want_baseline
-                        .then(|| ScanBaseline::capture(cache_key.clone(), &final_tree));
-                    let fresh_drives = scanner::list_drives();
-                    let cache_bytes = cache::cache_total_bytes();
+                    let final_arc = Arc::new(final_tree);
                     let _ = tx.send(ScanEvent::Finished {
                         generation,
-                        result: Ok(final_tree),
+                        result: Ok(Arc::clone(&final_arc)),
                         sorted_by,
-                        baseline: base,
-                        drives: fresh_drives,
-                        cache_bytes,
                     });
+                    if save_cache {
+                        let _ = cache::save_cached_scan(&cache_key, &final_arc, &pre_cps);
+                        let _ = cache_bytes_tx.send(cache::cache_total_bytes());
+                    }
                 }
                 Err(err) => {
                     let _ = tx.send(ScanEvent::Finished {
                         generation,
                         result: Err(err),
                         sorted_by,
-                        baseline: None,
-                        drives: Vec::new(),
-                        cache_bytes: 0,
                     });
                 }
             }
@@ -1881,13 +1910,14 @@ impl BoughByteApp {
 
     fn apply_incoming_tree(
         &mut self,
-        mut tree: ScanTree,
+        mut tree: Arc<ScanTree>,
         sorted_by: (SortColumn, SortDir),
         is_final: bool,
         is_first_snapshot: bool,
     ) {
         if sorted_by != (self.tree_view.sort_col, self.tree_view.sort_dir) {
-            tree.sort_children(self.tree_view.sort_col, self.tree_view.sort_dir);
+            Arc::make_mut(&mut tree)
+                .sort_children(self.tree_view.sort_col, self.tree_view.sort_dir);
         }
 
         // Preserve user's expanded folders and selection across live snapshots using relative paths.
@@ -1932,7 +1962,7 @@ impl BoughByteApp {
             }
         }
 
-        let old = self.tree.replace(Arc::new(tree));
+        let old = self.tree.replace(tree);
         drop_tree_async(old);
         self.tree_gen = self.tree_gen.wrapping_add(1);
         self.tree_view.mark_dirty();
@@ -1943,54 +1973,20 @@ impl BoughByteApp {
         }
     }
 
-    fn adopt_baseline_if_needed(
-        &mut self,
-        incoming: Option<ScanBaseline>,
-        allow_initial_usn_update: bool,
-    ) {
-        let Some(base) = incoming else {
-            return;
-        };
-        let Some(cur_key) = self.current_target_key() else {
-            drop_baseline_async(Some(base));
-            return;
-        };
-        if base.target_key != cur_key {
-            drop_baseline_async(Some(base));
-            return;
-        }
-        let has_matching = self
-            .baseline
-            .as_ref()
-            .is_some_and(|b| b.target_key == cur_key);
-        if !has_matching || (allow_initial_usn_update && !self.baseline_user_mutated) {
-            drop_baseline_async(self.baseline.replace(base));
-        } else {
-            drop_baseline_async(Some(base));
-        }
-    }
-
     fn poll_scan(&mut self) {
         struct PendingCached {
-            tree: ScanTree,
+            tree: Arc<ScanTree>,
             sorted_by: (SortColumn, SortDir),
-            baseline: Option<ScanBaseline>,
             has_checkpoints: bool,
         }
         struct PendingUsn {
-            tree: Option<ScanTree>,
+            tree: Option<Arc<ScanTree>>,
             sorted_by: (SortColumn, SortDir),
-            baseline: Option<ScanBaseline>,
             outcome: SyncOutcome,
-            drives: Vec<DriveInfo>,
-            cache_bytes: u64,
         }
         struct PendingFinished {
-            result: Result<ScanTree, String>,
+            result: Result<Arc<ScanTree>, String>,
             sorted_by: (SortColumn, SortDir),
-            baseline: Option<ScanBaseline>,
-            drives: Vec<DriveInfo>,
-            cache_bytes: u64,
         }
 
         let Some(ref mut active) = self.active_scan else {
@@ -1999,7 +1995,7 @@ impl BoughByteApp {
         let current_gen = self.scan_generation;
 
         let mut cached_loaded: Option<PendingCached> = None;
-        let mut latest_snapshot: Option<(ScanTree, (SortColumn, SortDir))> = None;
+        let mut latest_snapshot: Option<(Arc<ScanTree>, (SortColumn, SortDir))> = None;
         let mut usn_finished: Option<PendingUsn> = None;
         let mut fallback_to_full = false;
         let mut finished: Option<PendingFinished> = None;
@@ -2012,22 +2008,18 @@ impl BoughByteApp {
                     generation,
                     tree,
                     sorted_by,
-                    baseline,
                     has_checkpoints,
                 }) => {
                     if generation == current_gen {
                         if let Some(old) = cached_loaded.replace(PendingCached {
                             tree,
                             sorted_by,
-                            baseline,
                             has_checkpoints,
                         }) {
-                            drop_tree_async(Some(Arc::new(old.tree)));
-                            drop_baseline_async(old.baseline);
+                            drop_tree_async(Some(old.tree));
                         }
                     } else {
-                        drop_tree_async(Some(Arc::new(tree)));
-                        drop_baseline_async(baseline);
+                        drop_tree_async(Some(tree));
                     }
                 }
                 Ok(ScanEvent::Snapshot {
@@ -2037,34 +2029,27 @@ impl BoughByteApp {
                 }) => {
                     if generation == current_gen {
                         if let Some((old_snap, _)) = latest_snapshot.replace((tree, sorted_by)) {
-                            drop_tree_async(Some(Arc::new(old_snap)));
+                            drop_tree_async(Some(old_snap));
                         }
                     } else {
-                        drop_tree_async(Some(Arc::new(tree)));
+                        drop_tree_async(Some(tree));
                     }
                 }
                 Ok(ScanEvent::UsnSyncFinished {
                     generation,
                     tree,
                     sorted_by,
-                    baseline,
                     outcome,
-                    drives,
-                    cache_bytes,
                 }) => {
                     if generation == current_gen {
                         usn_finished = Some(PendingUsn {
                             tree,
                             sorted_by,
-                            baseline,
                             outcome,
-                            drives,
-                            cache_bytes,
                         });
                         break;
                     } else {
-                        drop_tree_async(tree.map(Arc::new));
-                        drop_baseline_async(baseline);
+                        drop_tree_async(tree);
                     }
                 }
                 Ok(ScanEvent::FallbackToFullScan { generation }) => {
@@ -2076,24 +2061,12 @@ impl BoughByteApp {
                     generation,
                     result,
                     sorted_by,
-                    baseline,
-                    drives,
-                    cache_bytes,
                 }) => {
                     if generation == current_gen {
-                        finished = Some(PendingFinished {
-                            result,
-                            sorted_by,
-                            baseline,
-                            drives,
-                            cache_bytes,
-                        });
+                        finished = Some(PendingFinished { result, sorted_by });
                         break;
-                    } else {
-                        if let Ok(t) = result {
-                            drop_tree_async(Some(Arc::new(t)));
-                        }
-                        drop_baseline_async(baseline);
+                    } else if let Ok(t) = result {
+                        drop_tree_async(Some(t));
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -2106,11 +2079,9 @@ impl BoughByteApp {
 
         let is_first = !active.first_snapshot_applied;
 
-        // Apply cached tree first so even if UsnSyncFinished(InstantUpToDate) arrives in the
-        // very same frame, the cached tree is always installed before finalizing.
         if let Some(cached) = cached_loaded {
             self.load_cached_tree_into_ui(cached.tree, cached.sorted_by);
-            self.adopt_baseline_if_needed(cached.baseline, false);
+            self.spawn_async_baseline_if_needed(false);
             self.cache_status = if cached.has_checkpoints {
                 CacheStatus::CheckingChanges
             } else {
@@ -2128,16 +2099,12 @@ impl BoughByteApp {
         if let Some(usn) = usn_finished {
             self.active_scan = None;
             if let Some((stale_snap, _)) = latest_snapshot {
-                drop_tree_async(Some(Arc::new(stale_snap)));
+                drop_tree_async(Some(stale_snap));
             }
-            if !usn.drives.is_empty() {
-                self.drives = usn.drives;
-            }
-            self.cached_cache_bytes = usn.cache_bytes;
+            self.spawn_async_drives_refresh();
             match usn.outcome {
                 SyncOutcome::InstantUpToDate { elapsed_ms } => {
                     self.cache_status = CacheStatus::UpToDateUsn { elapsed_ms };
-                    self.sync_tree_drive_free_space();
                     self.save_settings_now();
                 }
                 SyncOutcome::DeltaPatched {
@@ -2146,9 +2113,7 @@ impl BoughByteApp {
                 } => {
                     if let Some(tree) = usn.tree {
                         self.apply_incoming_tree(tree, usn.sorted_by, true, false);
-                        self.adopt_baseline_if_needed(usn.baseline, true);
-                    } else {
-                        drop_baseline_async(usn.baseline);
+                        self.spawn_async_baseline_if_needed(true);
                     }
                     self.cache_status = CacheStatus::SyncedUsn {
                         changed_dirs,
@@ -2156,27 +2121,22 @@ impl BoughByteApp {
                     };
                 }
                 SyncOutcome::FullRescan => {
-                    drop_baseline_async(usn.baseline);
                     self.cache_status = CacheStatus::None;
                 }
             }
         } else if let Some(done) = finished {
             self.active_scan = None;
             if let Some((stale_snap, _)) = latest_snapshot {
-                drop_tree_async(Some(Arc::new(stale_snap)));
+                drop_tree_async(Some(stale_snap));
             }
             self.cache_status = CacheStatus::None;
             match done.result {
                 Ok(tree) => {
-                    if !done.drives.is_empty() {
-                        self.drives = done.drives;
-                    }
-                    self.cached_cache_bytes = done.cache_bytes;
                     self.apply_incoming_tree(tree, done.sorted_by, true, is_first);
-                    self.adopt_baseline_if_needed(done.baseline, false);
+                    self.spawn_async_baseline_if_needed(false);
+                    self.spawn_async_drives_refresh();
                 }
                 Err(err) => {
-                    drop_baseline_async(done.baseline);
                     if !err.to_ascii_lowercase().contains("cancel") {
                         self.show_toast(format!("Sync failed: {err}"), true);
                     } else {
@@ -2185,14 +2145,12 @@ impl BoughByteApp {
                 }
             }
         } else if let Some((snap, sorted_by)) = latest_snapshot {
-            // Never overwrite an already-visible complete/cached tree with an intermediate partial
-            // snapshot during background refresh; wait cleanly for `Finished` to swap in exact truth.
             let preserve_existing = matches!(
                 self.cache_status,
                 CacheStatus::RefreshingInBackground | CacheStatus::CheckingChanges
             ) || self.tree.as_ref().is_some_and(|t| !t.stats.is_partial);
             if preserve_existing {
-                drop_tree_async(Some(Arc::new(snap)));
+                drop_tree_async(Some(snap));
             } else {
                 if let Some(ref mut act) = self.active_scan {
                     act.first_snapshot_applied = true;
@@ -2821,9 +2779,12 @@ impl BoughByteApp {
     }
 
     fn refresh_current_target(&mut self) {
+        // Use fast USN delta sync first when available (milliseconds!), falling back
+        // seamlessly to the staged full scan whenever a full refresh is needed.
+        let use_fast_delta = self.settings.enable_scan_cache;
         match self.current_target.clone() {
-            Some(ScanTarget::Path(p)) => self.start_scan_internal(p, None, true),
-            Some(ScanTarget::AllDisks) => self.start_scan_all_disks_internal(true),
+            Some(ScanTarget::Path(p)) => self.start_scan_internal(p, None, !use_fast_delta),
+            Some(ScanTarget::AllDisks) => self.start_scan_all_disks_internal(!use_fast_delta),
             None => {}
         }
     }
@@ -4490,6 +4451,7 @@ impl eframe::App for BoughByteApp {
             || self.fonts_rx.is_some()
             || self.local_audit_rx.is_some()
             || self.baseline_rx.is_some()
+            || self.cache_bytes_rx.is_some()
             || self.sort_rx.is_some()
             || self.context_menu_rx.is_some()
             || self.drives_refresh_rx.is_some()
