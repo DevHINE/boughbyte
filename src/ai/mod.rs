@@ -446,6 +446,19 @@ impl AiSettings {
         !self.active_api_key().trim().is_empty()
     }
 
+    /// Maximum character budget for the disk dossier so free-tier APIs never hit HTTP 413 or TPM caps.
+    pub fn recommended_dossier_chars(&self) -> usize {
+        if self.provider == AiProvider::InstantFree
+            || (self.provider.requires_api_key() && self.active_api_key().trim().is_empty())
+        {
+            8_200
+        } else if self.provider == AiProvider::Groq {
+            10_500
+        } else {
+            18_000
+        }
+    }
+
     pub fn sanitized(mut self) -> Self {
         if self.model.trim().is_empty() {
             self.model = self.provider.default_model().to_string();

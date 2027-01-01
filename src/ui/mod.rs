@@ -726,20 +726,11 @@ impl BoughByteApp {
 
         if let Some(path) = initial_path {
             app.start_scan_target(path);
-        } else if app.settings.enable_scan_cache
-            && let Some(last) = app.settings.last_scan_target.clone()
-        {
-            if last == cache::ALL_DISKS_CACHE_KEY {
-                if cache::cache_file_path(cache::ALL_DISKS_CACHE_KEY).is_some_and(|p| p.exists()) {
-                    app.start_scan_all_disks_internal(false);
-                }
-            } else {
-                let p = PathBuf::from(&last);
-                let key = cache::cache_key_for_path(&p);
-                if p.exists() && cache::cache_file_path(&key).is_some_and(|f| f.exists()) {
-                    app.start_scan_internal(p, None, false);
-                }
-            }
+        } else if !app.drives.is_empty() {
+            // Automatically start scanning all local disks on launch (instant cache + USN delta
+            // when available, or immediate live turbo scan on first run). The user can Resync,
+            // switch drives, or browse any folder along the way at any time.
+            app.start_scan_all_disks_internal(false);
         }
 
         app
@@ -1554,6 +1545,7 @@ impl BoughByteApp {
             &local_report,
             &privacy,
             settings.unused_days_threshold,
+            settings.recommended_dossier_chars(),
         );
         let tree_clone = tree.clone();
         let tree_gen = self.tree_gen;
@@ -1635,6 +1627,7 @@ impl BoughByteApp {
             &local_report,
             &privacy,
             settings.unused_days_threshold,
+            settings.recommended_dossier_chars(),
         );
         let history = self.ai_advisor.chat_messages.clone();
 

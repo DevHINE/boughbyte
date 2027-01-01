@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 const REQUEST_TIMEOUT_SECS: u64 = 75;
 const MODELS_TIMEOUT_SECS: u64 = 15;
+/// Pollinations Classic free API enforces a 16,000-char total cap across all messages.
+/// Keeping our payload strictly <= 13,600 chars leaves generous headroom for JSON envelope overhead.
+const INSTANT_FREE_MAX_TOTAL_CHARS: usize = 13_600;
 
 #[derive(Debug, Clone)]
 pub struct AiAuditResult {
@@ -74,6 +77,62 @@ fn models_list_url(provider: AiProvider, base_url: &str) -> String {
     }
 }
 
+fn fit_messages_to_budget(messages: &[Value], max_total_chars: usize) -> Vec<Value> {
+    let mut out: Vec<Value> = messages.to_vec();
+    let total_chars = |msgs: &[Value]| -> usize {
+        msgs.iter()
+            .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+            .map(|s| s.chars().count() + 24)
+            .sum()
+    };
+
+    // 1. Drop oldest intermediate chat history turns first (keeping system [0] and latest user [last])
+    while out.len() > 2 && total_chars(&out) > max_total_chars {
+        out.remove(1);
+    }
+
+    // 2. If still over budget, trim the largest message content cleanly on newline boundaries
+    let mut cur_total = total_chars(&out);
+    if cur_total > max_total_chars && !out.is_empty() {
+        let excess = cur_total - max_total_chars;
+        if let Some((idx, len)) = out
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                m.get("content")
+                    .and_then(|c| c.as_str())
+                    .map(|s| (i, s.chars().count()))
+            })
+            .max_by_key(|&(_, len)| len)
+        {
+            let target_len = len.saturating_sub(excess + 64).max(1200);
+            if let Some(s) = out[idx].get("content").and_then(|c| c.as_str()) {
+                let trimmed = crate::ai::analyzer::truncate_multiline_budget(s, target_len);
+                if let Some(obj) = out[idx].as_object_mut() {
+                    obj.insert("content".to_string(), Value::String(trimmed));
+                }
+            }
+        }
+        cur_total = total_chars(&out);
+        // Final hard clamp if multiple messages were huge
+        if cur_total > max_total_chars {
+            let per_msg = (max_total_chars / out.len().max(1)).max(800);
+            for m in &mut out {
+                if let Some(s) = m.get("content").and_then(|c| c.as_str())
+                    && s.chars().count() > per_msg
+                {
+                    let trimmed = crate::ai::analyzer::truncate_multiline_budget(s, per_msg);
+                    if let Some(obj) = m.as_object_mut() {
+                        obj.insert("content".to_string(), Value::String(trimmed));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 fn call_chat_single(
     provider: AiProvider,
     base_url: &str,
@@ -84,9 +143,14 @@ fn call_chat_single(
     temperature: f32,
 ) -> Result<(String, String), (u16, String)> {
     let url = chat_completions_url(provider, base_url);
+    let fitted_messages = if provider == AiProvider::InstantFree {
+        fit_messages_to_budget(messages, INSTANT_FREE_MAX_TOTAL_CHARS)
+    } else {
+        messages.to_vec()
+    };
     let payload = json!({
         "model": model,
-        "messages": messages,
+        "messages": fitted_messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     });
@@ -205,6 +269,21 @@ fn call_openai_compatible_chat(
     ) {
         Ok(res) => Ok(res),
         Err((code, err_msg)) => {
+            // Auto-retry once with ultra-compact prompt if ANY provider ever returns HTTP 413
+            if code == 413 {
+                let compact_msgs = fit_messages_to_budget(messages, 9_500);
+                if let Ok(retried) = call_chat_single(
+                    settings.provider,
+                    &base_url,
+                    api_key,
+                    &model,
+                    &compact_msgs,
+                    max_tokens,
+                    temperature,
+                ) {
+                    return Ok(retried);
+                }
+            }
             // Auto-fallback on OpenRouter if a specific `:free` model rotated or rate-limited
             if settings.provider == AiProvider::OpenRouter
                 && model != "openrouter/free"
@@ -781,5 +860,31 @@ mod tests {
 
         assert_eq!(findings[1].safety, SafetyLevel::DoNotDelete);
         assert!(!findings[1].selected_for_clean);
+    }
+
+    #[test]
+    fn instant_free_budget_enforcer_keeps_payload_strictly_below_16k_limit() {
+        let huge_dossier = "- C:\\Some\\Long\\Path\\Folder | 2.5 GB | 1000f | 200d\n".repeat(600);
+        assert!(huge_dossier.len() > 25_000);
+        let msgs = vec![
+            json!({"role": "system", "content": format!("System prompt\n{huge_dossier}")}),
+            json!({"role": "user", "content": "Old turn 1"}),
+            json!({"role": "assistant", "content": "Old reply 1"}),
+            json!({"role": "user", "content": "What can I delete?"}),
+        ];
+        let fitted = fit_messages_to_budget(&msgs, INSTANT_FREE_MAX_TOTAL_CHARS);
+        let total: usize = fitted
+            .iter()
+            .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+            .map(|s| s.chars().count())
+            .sum();
+        assert!(
+            total <= INSTANT_FREE_MAX_TOTAL_CHARS,
+            "expected <= {INSTANT_FREE_MAX_TOTAL_CHARS}, got {total}"
+        );
+        assert_eq!(
+            fitted.last().unwrap().get("content").unwrap().as_str(),
+            Some("What can I delete?")
+        );
     }
 }

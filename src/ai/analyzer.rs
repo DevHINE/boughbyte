@@ -1588,51 +1588,55 @@ fn is_direct_vendor_data_dir(rel: &str) -> bool {
     false
 }
 
-/// Builds a rich, dependency-aware full-device Disk Intelligence Dossier (~3k tokens)
-/// including installed Windows programs, linked app/game groups, drivers, AppData/ProgramData
-/// bloat, unused games & dormant files, top folders, top files, and extension stats.
+/// Builds a rich, dependency-aware full-device Disk Intelligence Dossier bounded cleanly to
+/// `max_chars` so it NEVER exceeds provider prompt limits (e.g. InstantFree's 16,000-char cap
+/// or Groq's 8k TPM free tier) while packing maximum signal per character!
 pub fn build_ai_disk_dossier(
     tree: &ScanTree,
     local_report: &SmartAuditReport,
     privacy: &PathPrivacyMap,
     unused_days_threshold: u32,
+    max_chars: usize,
 ) -> String {
     let now = Utc::now().timestamp();
     let root = tree.root_node();
     let installed = InstalledAppsIndex::collect_system();
-    let mut out = String::with_capacity(9600);
+    let compact = max_chars <= 10_000;
+    let mut out = String::with_capacity(max_chars.min(12_000));
 
-    out.push_str("=== BOUGHBYTE DEEP WINDOWS DISK & DEPENDENCY SNAPSHOT ===\n");
+    out.push_str("=== WINDOWS DISK & DEPENDENCY SNAPSHOT ===\n");
     out.push_str(&format!(
-        "Target: {}\nTotal Scanned Allocated: {} (Logical: {}) | Files: {} | Folders: {}\n",
+        "Target: {} | Alloc: {} | Files: {} | Folders: {}\n",
         privacy.redact(&tree.root_path.to_string_lossy()),
         format_bytes(root.allocated, SizeUnit::Auto),
-        format_bytes(root.size, SizeUnit::Auto),
         format_count(root.file_count),
         format_count(root.folder_count),
     ));
     if tree.stats.drive_total_bytes > 0 {
         out.push_str(&format!(
-            "Drive Capacity: {} | Free Space: {} | FS: {}\n",
+            "Drive: {} total, {} free ({})\n",
             format_bytes(tree.stats.drive_total_bytes, SizeUnit::Auto),
             format_bytes(tree.stats.drive_free_bytes, SizeUnit::Auto),
             tree.stats.fs_name
         ));
     }
 
-    // Include a concise sample of installed Windows apps so AI can tell installed vs uninstalled leftovers!
+    // Concise installed Windows apps list so AI distinguishes installed vs uninstalled leftovers
     if !installed.apps.is_empty() {
+        let app_limit = if compact { 32 } else { 55 };
         out.push_str(&format!(
-            "\n--- INSTALLED WINDOWS APPS/GAMES SAMPLE ({} total in Registry) ---\n",
+            "\nINSTALLED APPS ({} total): ",
             installed.apps.len()
         ));
         let names: Vec<&str> = installed
             .apps
             .iter()
-            .take(55)
+            .take(app_limit)
             .map(|a| a.display_name.as_str())
             .collect();
-        out.push_str(&names.join(" | "));
+        let joined = names.join(", ");
+        let cap = if compact { 900 } else { 1800 };
+        out.push_str(&truncate_utf8_chars(&joined, cap));
         out.push('\n');
     }
 
@@ -1722,12 +1726,20 @@ pub fn build_ai_disk_dossier(
         }
     }
 
+    let n_heavy = if compact { 20 } else { 34 };
+    let n_games = if compact { 12 } else { 18 };
+    let n_drivers = if compact { 10 } else { 16 };
+    let n_appdata = if compact { 12 } else { 20 };
+    let n_files = if compact { 14 } else { 22 };
+    let n_dormant = if compact { 12 } else { 18 };
+    let n_local = if compact { 8 } else { 12 };
+
     heavy_dirs.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-    out.push_str("\n--- TOP LARGEST FOLDERS (Depth 1-4) ---\n");
-    for (p, alloc, files, days, _) in heavy_dirs.iter().take(36) {
+    out.push_str("\nTOP FOLDERS:\n");
+    for (p, alloc, files, days, _) in heavy_dirs.iter().take(n_heavy) {
         let age = days.map(|d| format!("{d}d")).unwrap_or_else(|| "?".into());
         out.push_str(&format!(
-            "- {p} | {} | {} files | age {age}\n",
+            "- {p} | {} | {}f | {age}\n",
             format_bytes(*alloc, SizeUnit::Auto),
             format_count(*files)
         ));
@@ -1735,11 +1747,11 @@ pub fn build_ai_disk_dossier(
 
     if !game_folders.is_empty() {
         game_folders.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-        out.push_str("\n--- DETECTED GAMES & LAUNCHERS ---\n");
-        for (p, launcher, alloc, days) in game_folders.iter().take(18) {
+        out.push_str("\nGAMES:\n");
+        for (p, launcher, alloc, days) in game_folders.iter().take(n_games) {
             let age = days.map(|d| format!("{d}d")).unwrap_or_else(|| "?".into());
             out.push_str(&format!(
-                "- [{launcher}] {p} | {} | untouched {age}\n",
+                "- [{launcher}] {p} | {} | {age}\n",
                 format_bytes(*alloc, SizeUnit::Auto)
             ));
         }
@@ -1747,11 +1759,11 @@ pub fn build_ai_disk_dossier(
 
     if !driver_related.is_empty() {
         driver_related.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        out.push_str("\n--- DRIVER, ANTI-CHEAT & HARDWARE FOLDERS ---\n");
-        for (p, alloc, files, days) in driver_related.iter().take(16) {
+        out.push_str("\nDRIVERS/HARDWARE:\n");
+        for (p, alloc, files, days) in driver_related.iter().take(n_drivers) {
             let age = days.map(|d| format!("{d}d")).unwrap_or_else(|| "?".into());
             out.push_str(&format!(
-                "- {p} | {} | {} files | age {age}\n",
+                "- {p} | {} | {}f | {age}\n",
                 format_bytes(*alloc, SizeUnit::Auto),
                 format_count(*files)
             ));
@@ -1760,30 +1772,26 @@ pub fn build_ai_disk_dossier(
 
     if !appdata_heavy.is_empty() {
         appdata_heavy.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        out.push_str("\n--- HEAVY APPDATA FOLDERS (with Windows Registry match status) ---\n");
-        for (p, alloc, days, is_inst) in appdata_heavy.iter().take(20) {
+        out.push_str("\nHEAVY APPDATA:\n");
+        for (p, alloc, days, is_inst) in appdata_heavy.iter().take(n_appdata) {
             let age = days.map(|d| format!("{d}d")).unwrap_or_else(|| "?".into());
-            let tag = if *is_inst {
-                "installed"
-            } else {
-                "NOT-in-registry"
-            };
+            let tag = if *is_inst { "inst" } else { "NOT-in-reg" };
             out.push_str(&format!(
-                "- [{tag}] {p} | {} | age {age}\n",
+                "- [{tag}] {p} | {} | {age}\n",
                 format_bytes(*alloc, SizeUnit::Auto)
             ));
         }
     }
 
     if !tree.analytics.top_files.is_empty() {
-        out.push_str("\n--- TOP LARGEST FILES ---\n");
-        for f in tree.analytics.top_files.iter().take(22) {
+        out.push_str("\nTOP FILES:\n");
+        for f in tree.analytics.top_files.iter().take(n_files) {
             let p = privacy.redact(&f.full_path.to_string_lossy());
             let age = days_since(now, f.modified)
                 .map(|d| format!("{d}d"))
                 .unwrap_or_else(|| "?".into());
             out.push_str(&format!(
-                "- {p} | {} | age {age}\n",
+                "- {p} | {} | {age}\n",
                 format_bytes(f.allocated.max(f.size), SizeUnit::Auto)
             ));
         }
@@ -1791,23 +1799,19 @@ pub fn build_ai_disk_dossier(
 
     if !dormant_items.is_empty() {
         dormant_items.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        out.push_str(&format!(
-            "\n--- OLD / UNUSED LARGE ITEMS (>= {unused_days_threshold} days) ---\n"
-        ));
-        for (p, alloc, days, is_dir) in dormant_items.iter().take(18) {
-            let kind = if *is_dir { "DIR" } else { "FILE" };
+        out.push_str(&format!("\nUNUSED (>={unused_days_threshold}d):\n"));
+        for (p, alloc, days, is_dir) in dormant_items.iter().take(n_dormant) {
+            let kind = if *is_dir { "D" } else { "F" };
             out.push_str(&format!(
-                "- [{kind}] {p} | {} | untouched {days}d\n",
+                "- [{kind}] {p} | {} | {days}d\n",
                 format_bytes(*alloc, SizeUnit::Auto)
             ));
         }
     }
 
     if !local_report.findings.is_empty() {
-        out.push_str(
-            "\n--- LOCAL FINDINGS ALREADY FLAGGED (also identify linked/unrecognized items!) ---\n",
-        );
-        for f in local_report.findings.iter().take(12) {
+        out.push_str("\nLOCAL FLAGS:\n");
+        for f in local_report.findings.iter().take(n_local) {
             out.push_str(&format!(
                 "- [{}] {} ({})\n",
                 f.safety.label(),
@@ -1817,6 +1821,35 @@ pub fn build_ai_disk_dossier(
         }
     }
 
+    truncate_multiline_budget(&out, max_chars.max(2000))
+}
+
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+pub(crate) fn truncate_multiline_budget(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(max_chars + 32);
+    let mut count = 0usize;
+    let limit = max_chars.saturating_sub(32);
+    for line in s.lines() {
+        let len = line.chars().count() + 1;
+        if count + len > limit {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        count += len;
+    }
+    out.push_str("...(truncated to fit model limit)\n");
     out
 }
 
