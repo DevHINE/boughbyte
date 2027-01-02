@@ -2,8 +2,8 @@ use crate::ui::AppSettings;
 use crate::ui::i18n::{AppLanguage, TextKey, tr};
 use crate::ui::text::shape_for_display;
 use crate::ui::theme::{
-    Palette, ThemeMode, draw_close_icon, draw_progress_bar, draw_search_icon, draw_shield_icon,
-    toolbar_divider, truncate_middle,
+    Palette, ThemeMode, draw_chevron, draw_close_icon, draw_progress_bar, draw_search_icon,
+    draw_shield_icon, toolbar_divider, truncate_middle,
 };
 use crate::ui::tree_view::VisibleColumns;
 use boughbyte::model::{DriveInfo, ProgressSnapshot, SizeUnit, format_bytes, format_count};
@@ -145,7 +145,7 @@ pub fn show_toolbar(
             let compact_ai = avail_w < 960.0;
             let ai_w = if compact_ai { 46.0 } else { 88.0 };
             let feedback_w = 80.0;
-            let view_w = 58.0;
+            let view_w = 68.0;
             let right_w =
                 ai_w + 6.0 + view_w + 6.0 + feedback_w + 6.0 + admin_w + 6.0 + upd_w;
             let (left_rect, right_rect) = split_disjoint_row(row_rect, right_w, 10.0);
@@ -694,377 +694,614 @@ fn show_view_menu(
     let mut action: Option<ToolbarAction> = None;
     let lang = state.lang;
 
-    ui.menu_button(
-        RichText::new(tr(lang, TextKey::View).as_ref())
-            .size(12.2)
-            .color(palette.text_primary),
+    let popup_id = ui.make_persistent_id("boughbyte_view_menu_popover");
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+
+    // Sleek matching 26px toolbar trigger button with crisp down chevron
+    let label_str = tr(lang, TextKey::View);
+    let galley = ui.painter().layout_no_wrap(
+        label_str.into_owned(),
+        egui::FontId::proportional(12.0),
+        if is_open {
+            palette.accent
+        } else {
+            palette.text_primary
+        },
+    );
+    let btn_w = (galley.size().x + 28.0).max(62.0);
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(btn_w, 26.0), Sense::click());
+    if btn_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let btn_bg = if is_open {
+        palette.accent_soft
+    } else if btn_resp.hovered() {
+        palette.bg_row_hover
+    } else {
+        palette.bg_elevated
+    };
+    let btn_border = if is_open {
+        palette.accent.gamma_multiply(0.75)
+    } else if btn_resp.hovered() {
+        palette.border_strong
+    } else {
+        palette.border_subtle
+    };
+    ui.painter()
+        .rect_filled(btn_rect, CornerRadius::same(6), btn_bg);
+    ui.painter().rect_stroke(
+        btn_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, btn_border),
+        StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        btn_rect.left() + 9.0,
+        btn_rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(
+        text_pos,
+        galley,
+        if is_open {
+            palette.accent
+        } else {
+            palette.text_primary
+        },
+    );
+    draw_chevron(
+        ui.painter(),
+        Pos2::new(btn_rect.right() - 10.5, btn_rect.center().y + 0.5),
+        true,
+        if is_open {
+            palette.accent
+        } else {
+            palette.text_muted
+        },
+    );
+
+    if btn_resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+
+    let cols_open_id = ui.make_persistent_id("boughbyte_view_cols_expanded");
+    let mut close_now = false;
+
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &btn_resp,
+        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
-            ui.set_min_width(265.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
+            let panel_w = 296.0;
+            ui.set_min_width(panel_w);
+            ui.set_max_width(panel_w);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-            // ── Language (10 Languages, Default English) ──
-            let lang_lbl = format!(
-                "{}: {}",
-                tr(lang, TextKey::Language),
-                shape_for_display(lang.native_name())
-            );
-            ui.menu_button(lang_lbl, |ui| {
-                ui.set_min_width(160.0);
-                for l in AppLanguage::ALL {
-                    let display = shape_for_display(l.native_name());
-                    if ui
-                        .selectable_label(
-                            l == lang,
-                            format!("{}  ({})", display, l.code().to_uppercase()),
-                        )
-                        .clicked()
-                    {
-                        action = Some(ToolbarAction::SetLanguage(l));
-                        ui.close_menu();
-                    }
-                }
-            });
-
-            ui.add_space(2.0);
-            ui.separator();
-
-            // ── AI Assistant (Simple toggle + Optional Models modal) ──
-            let mut show_panel = state.show_right_panel;
-            if ui
-                .checkbox(&mut show_panel, tr(lang, TextKey::AiAdvisor).as_ref())
-                .changed()
-            {
-                action = Some(ToolbarAction::SetShowRightPanel(show_panel));
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(tr(lang, TextKey::AiModelsMenu).as_ref())
-                            .size(11.8)
-                            .color(palette.accent),
-                    )
-                    .fill(palette.accent_soft)
-                    .stroke(Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.45)))
-                    .corner_radius(CornerRadius::same(5)),
-                )
-                .clicked()
-            {
-                action = Some(ToolbarAction::OpenAiModelsModal);
-                ui.close_menu();
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close_now = true;
             }
 
-            ui.add_space(2.0);
-            ui.separator();
+            // ── Card 1: Appearance & Language ──
+            view_group_card(ui, palette, |ui| {
+                // Theme segmented control
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::Theme).as_ref().trim_end_matches(':'))
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::NONE
+                            .fill(palette.bg_canvas)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if mode_pill_btn(
+                                        ui,
+                                        tr(lang, TextKey::Dark).as_ref(),
+                                        state.theme_mode == ThemeMode::Dark,
+                                        palette,
+                                    ) {
+                                        action = Some(ToolbarAction::SetTheme(ThemeMode::Dark));
+                                    }
+                                    if mode_pill_btn(
+                                        ui,
+                                        tr(lang, TextKey::Light).as_ref(),
+                                        state.theme_mode == ThemeMode::Light,
+                                        palette,
+                                    ) {
+                                        action = Some(ToolbarAction::SetTheme(ThemeMode::Light));
+                                    }
+                                });
+                            });
+                    });
+                });
 
-            // ── Columns (clean submenu to keep View simple!) ──
-            ui.menu_button(tr(lang, TextKey::Columns).as_ref(), |ui| {
-                ui.set_min_width(180.0);
-                let mut cols = state.visible_columns;
-                let mut cols_changed = false;
-                cols_changed |= ui
-                    .checkbox(&mut cols.size, tr(lang, TextKey::ColSize).as_ref())
-                    .changed();
-                cols_changed |= ui
-                    .checkbox(
-                        &mut cols.allocated,
-                        tr(lang, TextKey::ColAllocated).as_ref(),
-                    )
-                    .changed();
-                cols_changed |= ui
-                    .checkbox(&mut cols.percent, tr(lang, TextKey::ColPercent).as_ref())
-                    .changed();
-                cols_changed |= ui
-                    .checkbox(&mut cols.change, tr(lang, TextKey::ColChange).as_ref())
-                    .changed();
-                cols_changed |= ui
-                    .checkbox(&mut cols.files, tr(lang, TextKey::ColFiles).as_ref())
-                    .changed();
-                cols_changed |= ui
-                    .checkbox(&mut cols.folders, tr(lang, TextKey::ColFolders).as_ref())
-                    .changed();
-                cols_changed |= ui
-                    .checkbox(&mut cols.modified, tr(lang, TextKey::ColModified).as_ref())
-                    .changed();
-                if cols_changed {
-                    action = Some(ToolbarAction::SetVisibleColumns(cols));
-                }
-                ui.separator();
-                if ui
-                    .button(tr(lang, TextKey::ResetColumnWidths).as_ref())
-                    .clicked()
-                {
-                    action = Some(ToolbarAction::ResetColumnWidths);
-                    ui.close_menu();
-                }
-            });
+                // Zoom segmented control
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::Zoom).as_ref().trim_end_matches(':'))
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::NONE
+                            .fill(palette.bg_canvas)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let minus = egui::Button::new(
+                                        RichText::new("−")
+                                            .strong()
+                                            .size(12.0)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(Vec2::new(24.0, 20.0));
+                                    if ui
+                                        .add_enabled(
+                                            state.ui_zoom > AppSettings::MIN_UI_ZOOM + 0.005,
+                                            minus,
+                                        )
+                                        .on_hover_text("Ctrl+-")
+                                        .clicked()
+                                    {
+                                        action = Some(ToolbarAction::SetUiZoom(
+                                            state.ui_zoom - AppSettings::UI_ZOOM_KEY_STEP,
+                                        ));
+                                    }
 
-            ui.add_space(2.0);
-            ui.separator();
+                                    let pct = egui::Button::new(
+                                        RichText::new(format!("{:.0}%", state.ui_zoom * 100.0))
+                                            .monospace()
+                                            .size(11.4)
+                                            .color(if (state.ui_zoom - 1.0).abs() < 0.005 {
+                                                palette.text_primary
+                                            } else {
+                                                palette.accent
+                                            }),
+                                    )
+                                    .fill(palette.bg_elevated)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(Vec2::new(48.0, 20.0));
+                                    if ui.add(pct).on_hover_text("Reset 100% (Ctrl+0)").clicked() {
+                                        action = Some(ToolbarAction::SetUiZoom(1.0));
+                                    }
 
-            // ── Display ──
-            menu_section_header(ui, tr(lang, TextKey::Display).as_ref(), palette);
+                                    let plus = egui::Button::new(
+                                        RichText::new("+")
+                                            .strong()
+                                            .size(12.0)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(Vec2::new(24.0, 20.0));
+                                    if ui
+                                        .add_enabled(
+                                            state.ui_zoom < AppSettings::MAX_UI_ZOOM - 0.005,
+                                            plus,
+                                        )
+                                        .on_hover_text("Ctrl++")
+                                        .clicked()
+                                    {
+                                        action = Some(ToolbarAction::SetUiZoom(
+                                            state.ui_zoom + AppSettings::UI_ZOOM_KEY_STEP,
+                                        ));
+                                    }
+                                });
+                            });
+                    });
+                });
 
-            ui.menu_button(
-                format!("{}: {}", tr(lang, TextKey::Units), state.size_unit.label()),
-                |ui| {
-                    ui.set_min_width(110.0);
-                    for u in SizeUnit::ALL {
-                        if ui
-                            .selectable_label(u == state.size_unit, u.label())
-                            .clicked()
-                        {
-                            action = Some(ToolbarAction::SetSizeUnit(u));
-                            ui.close_menu();
-                        }
-                    }
-                },
-            );
-
-            ui.add_enabled_ui(state.has_tree, |ui| {
-                ui.menu_button(tr(lang, TextKey::ExpandLevel).as_ref(), |ui| {
-                    ui.set_min_width(135.0);
-                    for (key, lvl) in [
-                        (TextKey::Level1, 1usize),
-                        (TextKey::Level2, 2),
-                        (TextKey::Level3, 3),
-                        (TextKey::ExpandAll, usize::MAX),
-                        (TextKey::CollapseAll, 0),
-                    ] {
-                        if ui.button(tr(lang, key).as_ref()).clicked() {
-                            action = Some(ToolbarAction::ExpandToLevel(lvl));
-                            ui.close_menu();
-                        }
-                    }
+                // Language picker row
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::Language).as_ref())
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let current_lang = shape_for_display(lang.native_name());
+                        egui::ComboBox::from_id_salt("view_menu_lang_combo")
+                            .width(136.0)
+                            .selected_text(current_lang.as_ref())
+                            .show_ui(ui, |ui| {
+                                for l in AppLanguage::ALL {
+                                    let display = shape_for_display(l.native_name());
+                                    if ui
+                                        .selectable_label(
+                                            l == lang,
+                                            format!("{}  ({})", display, l.code().to_uppercase()),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(ToolbarAction::SetLanguage(l));
+                                    }
+                                }
+                            });
+                    });
                 });
             });
 
-            let mut group = state.group_files;
-            if ui
-                .checkbox(&mut group, tr(lang, TextKey::GroupFiles).as_ref())
-                .changed()
-            {
-                action = Some(ToolbarAction::ToggleGroupFiles);
-            }
+            // ── Card 2: Layout, Units, Expand & Columns ──
+            view_group_card(ui, palette, |ui| {
+                // AI Panel toggle + optional AI Models button on the same tidy row
+                ui.horizontal(|ui| {
+                    let mut show_panel = state.show_right_panel;
+                    if ui
+                        .checkbox(
+                            &mut show_panel,
+                            RichText::new(tr(lang, TextKey::AiAdvisor).as_ref()).size(12.0),
+                        )
+                        .changed()
+                    {
+                        action = Some(ToolbarAction::SetShowRightPanel(show_panel));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let models_btn = egui::Button::new(
+                            RichText::new(tr(lang, TextKey::AiModelsMenu).as_ref())
+                                .size(11.2)
+                                .color(palette.accent),
+                        )
+                        .fill(palette.accent_soft)
+                        .stroke(Stroke::new(1.0_f32, palette.accent.gamma_multiply(0.45)))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(0.0, 21.0));
+                        if ui.add(models_btn).clicked() {
+                            action = Some(ToolbarAction::OpenAiModelsModal);
+                            close_now = true;
+                        }
+                    });
+                });
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(lang, TextKey::Zoom).as_ref())
-                        .size(12.0)
-                        .color(palette.text_secondary),
-                );
-                ui.add_space(4.0);
-                let minus_btn = egui::Button::new(
-                    RichText::new("-")
-                        .strong()
-                        .size(12.0)
-                        .color(palette.text_primary),
-                )
-                .fill(palette.bg_panel)
-                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(24.0, 21.0));
+                let mut group = state.group_files;
                 if ui
-                    .add_enabled(state.ui_zoom > AppSettings::MIN_UI_ZOOM + 0.005, minus_btn)
-                    .on_hover_text("Zoom Out (Ctrl+-)")
-                    .clicked()
+                    .checkbox(
+                        &mut group,
+                        RichText::new(tr(lang, TextKey::GroupFiles).as_ref()).size(12.0),
+                    )
+                    .changed()
                 {
-                    action = Some(ToolbarAction::SetUiZoom(
-                        state.ui_zoom - AppSettings::UI_ZOOM_KEY_STEP,
-                    ));
+                    action = Some(ToolbarAction::ToggleGroupFiles);
                 }
 
-                let pct_btn = egui::Button::new(
-                    RichText::new(format!("{:.0}%", state.ui_zoom * 100.0))
-                        .monospace()
-                        .size(11.8)
-                        .color(if (state.ui_zoom - 1.0).abs() < 0.005 {
-                            palette.text_primary
+                // Inline 1-click Units segmented strip
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::Units).as_ref())
+                            .size(11.8)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for u in SizeUnit::ALL.iter().copied().rev() {
+                            if compact_seg_btn(ui, u.label(), u == state.size_unit, palette) {
+                                action = Some(ToolbarAction::SetSizeUnit(u));
+                            }
+                        }
+                    });
+                });
+
+                // Inline 1-click Tree Expand Level strip
+                ui.add_enabled_ui(state.has_tree, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(lang, TextKey::ExpandLevel).as_ref())
+                                .size(11.8)
+                                .color(palette.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (lbl, lvl) in [
+                                ("−", 0usize),
+                                ("+", usize::MAX),
+                                ("3", 3),
+                                ("2", 2),
+                                ("1", 1),
+                            ] {
+                                let tip = match lvl {
+                                    0 => tr(lang, TextKey::CollapseAll),
+                                    usize::MAX => tr(lang, TextKey::ExpandAll),
+                                    1 => tr(lang, TextKey::Level1),
+                                    2 => tr(lang, TextKey::Level2),
+                                    _ => tr(lang, TextKey::Level3),
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(lbl).size(11.2).color(palette.text_primary),
+                                )
+                                .fill(palette.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(23.0, 20.0));
+                                if ui.add(btn).on_hover_text(tip.as_ref()).clicked() {
+                                    action = Some(ToolbarAction::ExpandToLevel(lvl));
+                                    close_now = true;
+                                }
+                            }
+                        });
+                    });
+                });
+
+                // Inline collapsible Columns grid (no flaky hover submenu!)
+                let mut cols_open = ui
+                    .data(|d| d.get_temp::<bool>(cols_open_id))
+                    .unwrap_or(false);
+                let (hdr_rect, hdr_resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
+                if hdr_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(hdr_rect, CornerRadius::same(5), palette.bg_row_hover);
+                }
+                ui.painter().text(
+                    Pos2::new(hdr_rect.left() + 4.0, hdr_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    tr(lang, TextKey::Columns).as_ref(),
+                    egui::FontId::proportional(11.8),
+                    palette.text_primary,
+                );
+                draw_chevron(
+                    ui.painter(),
+                    Pos2::new(hdr_rect.right() - 9.0, hdr_rect.center().y),
+                    cols_open,
+                    palette.text_muted,
+                );
+                if hdr_resp.clicked() {
+                    cols_open = !cols_open;
+                    ui.data_mut(|d| d.insert_temp(cols_open_id, cols_open));
+                }
+
+                if cols_open {
+                    let mut cols = state.visible_columns;
+                    let mut cols_changed = false;
+                    egui::Grid::new("view_columns_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(10.0, 4.0))
+                        .show(ui, |ui| {
+                            cols_changed |= ui
+                                .checkbox(
+                                    &mut cols.size,
+                                    RichText::new(tr(lang, TextKey::ColSize).as_ref()).size(11.4),
+                                )
+                                .changed();
+                            cols_changed |= ui
+                                .checkbox(
+                                    &mut cols.allocated,
+                                    RichText::new(tr(lang, TextKey::ColAllocated).as_ref())
+                                        .size(11.4),
+                                )
+                                .changed();
+                            ui.end_row();
+
+                            cols_changed |= ui
+                                .checkbox(
+                                    &mut cols.percent,
+                                    RichText::new(tr(lang, TextKey::ColPercent).as_ref())
+                                        .size(11.4),
+                                )
+                                .changed();
+                            cols_changed |= ui
+                                .checkbox(
+                                    &mut cols.change,
+                                    RichText::new(tr(lang, TextKey::ColChange).as_ref()).size(11.4),
+                                )
+                                .changed();
+                            ui.end_row();
+
+                            cols_changed |= ui
+                                .checkbox(
+                                    &mut cols.files,
+                                    RichText::new(tr(lang, TextKey::ColFiles).as_ref()).size(11.4),
+                                )
+                                .changed();
+                            cols_changed |= ui
+                                .checkbox(
+                                    &mut cols.folders,
+                                    RichText::new(tr(lang, TextKey::ColFolders).as_ref())
+                                        .size(11.4),
+                                )
+                                .changed();
+                            ui.end_row();
+
+                            cols_changed |= ui
+                                .checkbox(
+                                    &mut cols.modified,
+                                    RichText::new(tr(lang, TextKey::ColModified).as_ref())
+                                        .size(11.4),
+                                )
+                                .changed();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(
+                                            tr(lang, TextKey::ResetColumnWidths).as_ref(),
+                                        )
+                                        .size(10.8)
+                                        .color(palette.text_secondary),
+                                    )
+                                    .fill(palette.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                                    .corner_radius(CornerRadius::same(4)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(ToolbarAction::ResetColumnWidths);
+                                close_now = true;
+                            }
+                            ui.end_row();
+                        });
+                    if cols_changed {
+                        action = Some(ToolbarAction::SetVisibleColumns(cols));
+                    }
+                }
+            });
+
+            // ── Card 3: Cache & Windows Integration ──
+            view_group_card(ui, palette, |ui| {
+                ui.horizontal(|ui| {
+                    let mut cache_enabled = state.enable_scan_cache;
+                    if ui
+                        .checkbox(
+                            &mut cache_enabled,
+                            RichText::new(tr(lang, TextKey::ScanCache).as_ref()).size(12.0),
+                        )
+                        .on_hover_text(tr(lang, TextKey::EnableScanCache).as_ref())
+                        .changed()
+                    {
+                        action = Some(ToolbarAction::SetEnableScanCache(cache_enabled));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let clear_lbl = if state.cache_bytes > 0 {
+                            format!(
+                                "{} ({})",
+                                tr(lang, TextKey::AiChatClear),
+                                format_bytes(state.cache_bytes, SizeUnit::Auto)
+                            )
                         } else {
-                            palette.accent
-                        }),
-                )
-                .fill(palette.bg_panel)
-                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(48.0, 21.0));
+                            "0 B".to_string()
+                        };
+                        let clear_btn =
+                            egui::Button::new(RichText::new(clear_lbl).size(11.0).color(
+                                if state.cache_bytes > 0 {
+                                    palette.text_secondary
+                                } else {
+                                    palette.text_muted
+                                },
+                            ))
+                            .fill(palette.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(0.0, 21.0));
+                        if ui
+                            .add_enabled(state.cache_bytes > 0, clear_btn)
+                            .on_hover_text(tr(lang, TextKey::ClearScanCache).as_ref())
+                            .clicked()
+                        {
+                            action = Some(ToolbarAction::ClearScanCache);
+                        }
+                    });
+                });
+
+                let mut ctx_menu = state.explorer_context_menu;
                 if ui
-                    .add(pct_btn)
-                    .on_hover_text("Reset Zoom to 100% (Ctrl+0)")
-                    .clicked()
+                    .checkbox(
+                        &mut ctx_menu,
+                        RichText::new(tr(lang, TextKey::ExplorerContextMenu).as_ref()).size(11.8),
+                    )
+                    .changed()
                 {
-                    action = Some(ToolbarAction::SetUiZoom(1.0));
+                    action = Some(ToolbarAction::SetExplorerContextMenu(ctx_menu));
                 }
 
-                let plus_btn = egui::Button::new(
-                    RichText::new("+")
-                        .strong()
-                        .size(12.0)
-                        .color(palette.text_primary),
-                )
-                .fill(palette.bg_panel)
-                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(24.0, 21.0));
+                let mut always_admin = state.always_run_as_admin;
                 if ui
-                    .add_enabled(state.ui_zoom < AppSettings::MAX_UI_ZOOM - 0.005, plus_btn)
-                    .on_hover_text("Zoom In (Ctrl++)")
-                    .clicked()
+                    .checkbox(
+                        &mut always_admin,
+                        RichText::new(tr(lang, TextKey::AlwaysRunAsAdmin).as_ref()).size(11.8),
+                    )
+                    .changed()
                 {
-                    action = Some(ToolbarAction::SetUiZoom(
-                        state.ui_zoom + AppSettings::UI_ZOOM_KEY_STEP,
-                    ));
+                    action = Some(ToolbarAction::SetAlwaysRunAsAdmin(always_admin));
                 }
             });
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(lang, TextKey::Theme).as_ref())
-                        .size(12.0)
-                        .color(palette.text_secondary),
-                );
-                ui.add_space(4.0);
-                if mode_pill_btn(
-                    ui,
-                    tr(lang, TextKey::Dark).as_ref(),
-                    state.theme_mode == ThemeMode::Dark,
-                    palette,
-                ) {
-                    action = Some(ToolbarAction::SetTheme(ThemeMode::Dark));
-                }
-                if mode_pill_btn(
-                    ui,
-                    tr(lang, TextKey::Light).as_ref(),
-                    state.theme_mode == ThemeMode::Light,
-                    palette,
-                ) {
-                    action = Some(ToolbarAction::SetTheme(ThemeMode::Light));
-                }
-            });
-
-            ui.add_space(2.0);
-            ui.separator();
-
-            // ── Scan Cache (USN Delta) ──
-            menu_section_header(ui, tr(lang, TextKey::ScanCache).as_ref(), palette);
-
-            let mut cache_enabled = state.enable_scan_cache;
-            if ui
-                .checkbox(
-                    &mut cache_enabled,
-                    tr(lang, TextKey::EnableScanCache).as_ref(),
-                )
-                .changed()
-            {
-                action = Some(ToolbarAction::SetEnableScanCache(cache_enabled));
-            }
-
-            let cache_lbl = format!(
-                "{} ({})",
-                tr(lang, TextKey::ClearScanCache),
-                format_bytes(state.cache_bytes, SizeUnit::Auto)
-            );
-            let clear_cache_btn = egui::Button::new(RichText::new(cache_lbl).size(11.8).color(
-                if state.cache_bytes > 0 {
-                    palette.text_secondary
-                } else {
-                    palette.text_muted
-                },
-            ))
-            .fill(palette.bg_panel)
-            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-            .corner_radius(CornerRadius::same(5));
-            if ui
-                .add_enabled(state.cache_bytes > 0, clear_cache_btn)
-                .clicked()
-            {
-                action = Some(ToolbarAction::ClearScanCache);
-                ui.close_menu();
-            }
-
-            ui.add_space(2.0);
-            ui.separator();
-
-            // ── Windows Integration & Privileges ──
-            menu_section_header(ui, tr(lang, TextKey::WindowsIntegration).as_ref(), palette);
-
-            let mut ctx_menu = state.explorer_context_menu;
-            if ui
-                .checkbox(
-                    &mut ctx_menu,
-                    tr(lang, TextKey::ExplorerContextMenu).as_ref(),
-                )
-                .changed()
-            {
-                action = Some(ToolbarAction::SetExplorerContextMenu(ctx_menu));
-            }
-
-            let mut always_admin = state.always_run_as_admin;
-            if ui
-                .checkbox(
-                    &mut always_admin,
-                    tr(lang, TextKey::AlwaysRunAsAdmin).as_ref(),
-                )
-                .changed()
-            {
-                action = Some(ToolbarAction::SetAlwaysRunAsAdmin(always_admin));
-            }
-
-            ui.add_space(2.0);
-            ui.separator();
-
-            // ── Export ──
-            menu_section_header(ui, tr(lang, TextKey::Export).as_ref(), palette);
+            // ── Footer: Balanced 50/50 Export Row ──
             ui.add_enabled_ui(state.has_tree, |ui| {
+                let half_w = ((panel_w - 6.0) * 0.5).max(80.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let csv_btn = egui::Button::new(
                         RichText::new(tr(lang, TextKey::ExportCsv).as_ref())
-                            .size(11.8)
+                            .size(11.6)
                             .color(if state.has_tree {
-                                palette.text_secondary
+                                palette.text_primary
                             } else {
                                 palette.text_muted
                             }),
                     )
                     .fill(palette.bg_panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(5));
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(half_w, 26.0));
                     if ui.add(csv_btn).clicked() {
                         action = Some(ToolbarAction::ExportCsv);
-                        ui.close_menu();
+                        close_now = true;
                     }
 
                     let json_btn = egui::Button::new(
                         RichText::new(tr(lang, TextKey::ExportJson).as_ref())
-                            .size(11.8)
+                            .size(11.6)
                             .color(if state.has_tree {
-                                palette.text_secondary
+                                palette.text_primary
                             } else {
                                 palette.text_muted
                             }),
                     )
                     .fill(palette.bg_panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(5));
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(half_w, 26.0));
                     if ui.add(json_btn).clicked() {
                         action = Some(ToolbarAction::ExportJson);
-                        ui.close_menu();
+                        close_now = true;
                     }
                 });
             });
         },
     );
 
+    if close_now {
+        ui.memory_mut(|m| m.close_popup());
+    }
+
     action
 }
 
-fn menu_section_header(ui: &mut Ui, title: &str, palette: &Palette) {
-    ui.label(
-        RichText::new(title)
-            .strong()
-            .size(11.0)
-            .color(palette.text_muted),
-    );
+fn view_group_card(ui: &mut Ui, palette: &Palette, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::NONE
+        .fill(palette.bg_panel)
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            add_contents(ui);
+        });
+}
+
+fn compact_seg_btn(ui: &mut Ui, label: &str, active: bool, palette: &Palette) -> bool {
+    let btn = egui::Button::new(RichText::new(label).size(10.8).color(if active {
+        palette.accent
+    } else {
+        palette.text_secondary
+    }))
+    .fill(if active {
+        palette.accent_soft
+    } else {
+        palette.bg_elevated
+    })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if active {
+            palette.accent.gamma_multiply(0.55)
+        } else {
+            palette.border_subtle
+        },
+    ))
+    .corner_radius(CornerRadius::same(4))
+    .min_size(Vec2::new(0.0, 20.0));
+    ui.add(btn).clicked()
 }
 
 fn draw_brand_mark(
