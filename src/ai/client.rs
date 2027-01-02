@@ -228,10 +228,178 @@ fn prettify_model_name(raw: &str) -> String {
     }
 }
 
+/// Extracts `Retry after <N>s` cooldown seconds from rate-limit responses (e.g. Pollinations HTTP 402).
+pub(crate) fn parse_retry_after_secs(detail: &str) -> Option<u64> {
+    let lower = detail.to_ascii_lowercase();
+    for marker in ["retry after ", "retry in ", "wait "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(secs) = digits.parse::<u64>() {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
+/// Attempts a quick fallback to any configured free-key provider or running local Ollama
+/// when Instant Free AI hits its temporary per-IP cooldown.
+fn try_secondary_free_fallbacks(
+    settings: &AiSettings,
+    messages: &[Value],
+    max_tokens: u32,
+    temperature: f32,
+) -> Option<(String, String)> {
+    // 1. Any provider the user already saved a free key for (Groq / Gemini / OpenRouter)
+    for provider in [AiProvider::Groq, AiProvider::Gemini, AiProvider::OpenRouter] {
+        if provider == settings.provider {
+            continue;
+        }
+        let key = settings
+            .api_keys
+            .get(provider.id())
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        if !key.is_empty() {
+            let model = settings
+                .provider_models
+                .get(provider.id())
+                .filter(|m| !m.trim().is_empty())
+                .map(String::as_str)
+                .unwrap_or_else(|| provider.default_model());
+            if let Ok(ok) = call_chat_single(
+                provider,
+                provider.default_base_url(),
+                key,
+                model,
+                messages,
+                max_tokens,
+                temperature,
+            ) {
+                return Some(ok);
+            }
+        }
+    }
+
+    // 2. Fast local Ollama probe (350ms connect timeout -> zero delay if not installed!)
+    let local_url = if settings.local_base_url.trim().is_empty() {
+        AiProvider::OllamaLocal.default_base_url()
+    } else {
+        settings.local_base_url.trim()
+    };
+    let probe_agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(350))
+        .timeout_read(Duration::from_millis(500))
+        .build();
+    let models_url = models_list_url(AiProvider::OllamaLocal, local_url);
+    if let Ok(resp) = probe_agent.get(&models_url).call()
+        && let Ok(body) = resp.into_json::<Value>()
+        && let Some(first_model) = body
+            .get("data")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|m| m.get("id"))
+            .and_then(|s| s.as_str())
+        && let Ok(ok) = call_chat_single(
+            AiProvider::OllamaLocal,
+            local_url,
+            "",
+            first_model,
+            messages,
+            max_tokens,
+            temperature,
+        )
+    {
+        return Some(ok);
+    }
+
+    None
+}
+
+/// Calls Instant Free AI with automatic smart wait-and-retry for short cooldowns (`<= 20s`)
+/// and transparent fallback to any configured key provider or running local Ollama.
+fn call_instant_free_resilient(
+    settings: &AiSettings,
+    messages: &[Value],
+    max_tokens: u32,
+    temperature: f32,
+) -> Result<(String, String), String> {
+    let base = AiProvider::InstantFree.default_base_url();
+    let model = AiProvider::InstantFree.default_model();
+
+    match call_chat_single(
+        AiProvider::InstantFree,
+        base,
+        "",
+        model,
+        messages,
+        max_tokens,
+        temperature,
+    ) {
+        Ok(res) => Ok(res),
+        Err((402 | 429 | 502 | 503, err_msg)) => {
+            // 1. Try any already-configured free key provider or local Ollama first (instant!)
+            if let Some(fallback) =
+                try_secondary_free_fallbacks(settings, messages, max_tokens, temperature)
+            {
+                return Ok(fallback);
+            }
+
+            // 2. If Pollinations says `Retry after Xs` and X <= 20s, wait smoothly and retry once!
+            if let Some(wait_secs) = parse_retry_after_secs(&err_msg)
+                && wait_secs <= 20
+            {
+                std::thread::sleep(Duration::from_secs(wait_secs.saturating_add(1)));
+                if let Ok(retried) = call_chat_single(
+                    AiProvider::InstantFree,
+                    base,
+                    "",
+                    model,
+                    messages,
+                    max_tokens,
+                    temperature,
+                ) {
+                    return Ok(retried);
+                }
+            }
+
+            // 3. Friendly, clean message (no ugly raw HTTP 402 dump)
+            if let Some(wait_secs) = parse_retry_after_secs(&err_msg) {
+                Err(format!(
+                    "Free AI is cooling down — please try again in {wait_secs}s, or add a free Gemini/Groq/OpenRouter key in View -> AI Models for instant unlimited replies."
+                ))
+            } else {
+                Err("Free AI is temporarily busy — wait a few seconds and try again, or add a free Gemini/Groq key in View -> AI Models.".to_string())
+            }
+        }
+        Err((413, _)) => {
+            let compact = fit_messages_to_budget(messages, 9_500);
+            call_chat_single(
+                AiProvider::InstantFree,
+                base,
+                "",
+                model,
+                &compact,
+                max_tokens,
+                temperature,
+            )
+            .map_err(|(_, m)| m)
+        }
+        Err((_, err_msg)) => Err(err_msg),
+    }
+}
+
 /// Calls the configured AI provider with **automatic smart fallback**:
 /// - If an OpenRouter `:free` model is temporarily unavailable (404/429/402), automatically
 ///   falls back to `openrouter/free`.
 /// - If a cloud provider has no API key yet, automatically uses Instant Free AI (zero setup!).
+/// - If Instant Free AI hits a brief cooldown (`Retry after Xs <= 20s`), waits & retries seamlessly!
 fn call_openai_compatible_chat(
     settings: &AiSettings,
     messages: &[Value],
@@ -240,19 +408,10 @@ fn call_openai_compatible_chat(
 ) -> Result<(String, String), String> {
     let api_key = settings.active_api_key().trim();
 
-    // Seamless zero-friction experience: if the user picked a key-based provider without entering
-    // a key yet, transparently run on Instant Free AI so it still works immediately!
-    if settings.provider.requires_api_key() && api_key.is_empty() {
-        return call_chat_single(
-            AiProvider::InstantFree,
-            AiProvider::InstantFree.default_base_url(),
-            "",
-            AiProvider::InstantFree.default_model(),
-            messages,
-            max_tokens,
-            temperature,
-        )
-        .map_err(|(_, msg)| msg);
+    if settings.provider == AiProvider::InstantFree
+        || (settings.provider.requires_api_key() && api_key.is_empty())
+    {
+        return call_instant_free_resilient(settings, messages, max_tokens, temperature);
     }
 
     let base_url = settings.active_base_url();
@@ -304,15 +463,8 @@ fn call_openai_compatible_chat(
             if settings.provider != AiProvider::InstantFree
                 && settings.provider != AiProvider::OllamaLocal
                 && matches!(code, 402 | 429)
-                && let Ok(fallback) = call_chat_single(
-                    AiProvider::InstantFree,
-                    AiProvider::InstantFree.default_base_url(),
-                    "",
-                    AiProvider::InstantFree.default_model(),
-                    messages,
-                    max_tokens,
-                    temperature,
-                )
+                && let Ok(fallback) =
+                    call_instant_free_resilient(settings, messages, max_tokens, temperature)
             {
                 return Ok(fallback);
             }
@@ -526,7 +678,67 @@ pub fn run_ai_deep_audit(
     })
 }
 
-/// Deeply identifies any selected file, folder, game, or hardware driver — including linked files!
+/// Builds a crisp, structured instant local fallback answer for `run_ai_inspect_item`
+/// when the free cloud AI is temporarily cooling down, so the user still gets immediate clarity.
+fn build_local_inspect_fallback(item: &ItemInspectContext, is_arabic: bool) -> String {
+    let verdict = if item.protected_warning.is_some() {
+        "DO NOT DELETE"
+    } else if item
+        .local_hint
+        .as_deref()
+        .is_some_and(|h| h.starts_with("[SAFE]"))
+    {
+        "SAFE"
+    } else {
+        "REVIEW"
+    };
+
+    let mut lines = Vec::new();
+    lines.push(verdict.to_string());
+
+    if let Some(ref warn) = item.protected_warning {
+        lines.push(format!("- {warn}"));
+    } else if let Some(ref hint) = item.local_hint {
+        let clean_hint = hint
+            .trim_start_matches("[SAFE]")
+            .trim_start_matches("[REVIEW]")
+            .trim_start_matches("[PROTECTED]")
+            .trim();
+        lines.push(format!("- {clean_hint}"));
+    } else if is_arabic {
+        lines.push(format!(
+            "- العنصر: {} ({}).",
+            item.name,
+            crate::model::format_bytes(item.allocated, crate::model::SizeUnit::Auto)
+        ));
+        lines.push(
+            "- تحقّق من محتواه قبل الحذف، أو أعد المحاولة بعد ثوانٍ لتحليل AI أعمق.".to_string(),
+        );
+    } else {
+        lines.push(format!(
+            "- Item: {} ({}).",
+            item.name,
+            crate::model::format_bytes(item.allocated, crate::model::SizeUnit::Auto)
+        ));
+        lines.push(
+            "- Review contents before deleting, or retry AI in a few seconds for deeper analysis."
+                .to_string(),
+        );
+    }
+
+    if !item.related_paths.is_empty() {
+        let joined = item.related_paths.join(", ");
+        if is_arabic {
+            lines.push(format!("- مجلدات مرتبطة: {joined}"));
+        } else {
+            lines.push(format!("- Linked: {joined}"));
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Deeply identifies any selected file, folder, game, or hardware driver — cleanly and concisely!
 pub fn run_ai_inspect_item(
     settings: &AiSettings,
     item: &ItemInspectContext,
@@ -534,15 +746,21 @@ pub fn run_ai_inspect_item(
     language_instruction: &str,
 ) -> Result<AiInspectResult, String> {
     let item_text = format_item_prompt_context(item, privacy);
+    let is_arabic = language_instruction.contains("Arabic");
 
     let system_prompt = format!(
-        "You are BoughByte AI, an expert Windows filesystem, software dependency, game, and hardware driver investigator.\n\
-         A user selected a specific file or folder on their Windows PC and wants a crystal-clear breakdown:\n\
-         1. Identity: Exactly what program, game, Windows component, or hardware driver owns this?\n\
-         2. Dependencies / Linked Files: Is it connected to another installed app, launcher, anti-cheat, save folder, or driver? (Mention any linked folders!)\n\
-         3. Safety Verdict: Clearly state SAFE TO DELETE / REVIEW FIRST / DO NOT DELETE.\n\
-         4. Exact Impact & Best Action: What happens if deleted, and is there a cleaner official way (e.g. uninstall via Steam/Settings, pnputil, Disk Cleanup)?\n\
-         Keep it crisp, well-structured with short bullets (no wide markdown tables).\n\
+        "You are BoughByte AI, a concise Windows storage & software advisor.\n\
+         Explain the selected item in a super clean, simple, easy-to-read format.\n\
+         STRICT STYLE RULES:\n\
+         - NO robotic intros (NEVER say 'As a researcher...', 'Here is the breakdown...').\n\
+         - NO raw markdown symbols (NEVER write ###, **, __, `, or numbered section headers).\n\
+         - Keep the entire reply SHORT (4 to 5 crisp lines max!).\n\
+         - Stay naturally in ONE language (keep only actual file/app names like Steam or crashes in English).\n\
+         EXACT FORMAT:\n\
+         Line 1: ONLY one verdict tag: SAFE  or  REVIEW  or  DO NOT DELETE\n\
+         Line 2: - What it is (1 short clear sentence)\n\
+         Line 3: - Impact if deleted (1 short clear sentence; mention linked app/saves only if relevant)\n\
+         Line 4: - Best action (1 short practical recommendation)\n\
          {language_instruction}"
     );
 
@@ -551,14 +769,23 @@ pub fn run_ai_inspect_item(
         json!({"role": "user", "content": format!("Analyze this item:\n{item_text}")}),
     ];
 
-    let (raw, model_used) = call_openai_compatible_chat(settings, &msgs, 1000, 0.2)?;
-    Ok(AiInspectResult {
-        answer: privacy.restore(&raw),
-        model_used,
-    })
+    match call_openai_compatible_chat(settings, &msgs, 420, 0.2) {
+        Ok((raw, model_used)) => Ok(AiInspectResult {
+            answer: privacy.restore(&raw),
+            model_used,
+        }),
+        Err(err) if err.contains("cooling down") || err.contains("temporarily busy") => {
+            // Even if free cloud AI is cooling down, return a crisp instant local answer!
+            Ok(AiInspectResult {
+                answer: build_local_inspect_fallback(item, is_arabic),
+                model_used: "Instant Local Analysis".to_string(),
+            })
+        }
+        Err(err) => Err(err),
+    }
 }
 
-/// Interactive disk-grounded chat with crisp, direct, practical answers (no fluff!).
+/// Interactive disk-grounded chat with crisp, clean, practical answers (no markdown clutter!).
 pub fn run_ai_chat(
     settings: &AiSettings,
     dossier: &str,
@@ -568,12 +795,14 @@ pub fn run_ai_chat(
     language_instruction: &str,
 ) -> Result<AiChatResult, String> {
     let system_prompt = format!(
-        "You are BoughByte AI, a sharp, practical Windows storage, games, apps, and drivers assistant.\n\
-         Answer directly using the ACTUAL paths, sizes, games, installed apps, and ages from the snapshot below.\n\
-         RULES:\n\
-         - Be direct and concise — NO generic intro/outro filler, NO markdown tables.\n\
-         - Use clean bullet points: exact item/path + size + what it is + SAFE or NOT SAFE to delete.\n\
-         - Always mention if an item is linked to another app, game launcher, save folder, anti-cheat, or active driver.\n\
+        "You are BoughByte AI, a clean, friendly Windows disk cleanup assistant.\n\
+         Answer directly using the ACTUAL paths, sizes, games, installed apps, and ages below.\n\
+         STRICT STYLE RULES:\n\
+         - Be very short, clear, and easy to scan (max 5-7 concise lines).\n\
+         - NO raw markdown clutter (NO ### headers, NO **bold** stars, NO backticks, NO tables).\n\
+         - NO robotic intros or outros.\n\
+         - Use simple `- ` lines: Item name (Size) — short reason + safe or keep.\n\
+         - Mention linked apps/saves/drivers briefly when relevant.\n\
          {language_instruction}\n\n\
          {dossier}"
     );
@@ -591,7 +820,7 @@ pub fn run_ai_chat(
     }
     msgs.push(json!({"role": "user", "content": privacy.redact(user_question)}));
 
-    let (raw, model_used) = call_openai_compatible_chat(settings, &msgs, 1400, 0.3)?;
+    let (raw, model_used) = call_openai_compatible_chat(settings, &msgs, 700, 0.25)?;
     Ok(AiChatResult {
         reply: privacy.restore(&raw),
         model_used,
@@ -888,5 +1117,20 @@ mod tests {
             fitted.last().unwrap().get("content").unwrap().as_str(),
             Some("What can I delete?")
         );
+    }
+
+    #[test]
+    fn parse_retry_after_secs_extracts_pollinations_cooldown() {
+        assert_eq!(
+            parse_retry_after_secs(
+                "Free limit reached: 1 reply every 45 seconds per network. Retry after 4s, or get unlimited replies"
+            ),
+            Some(4)
+        );
+        assert_eq!(
+            parse_retry_after_secs("Please wait 12s before retrying"),
+            Some(12)
+        );
+        assert_eq!(parse_retry_after_secs("Unknown error"), None);
     }
 }

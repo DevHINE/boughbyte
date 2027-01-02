@@ -619,13 +619,23 @@ impl AiAdvisorState {
                                             }
                                         });
                                         ui.add_space(4.0);
-                                        let shaped =
-                                            shape_multiline_for_display(&msg.content, max_cols);
-                                        ui.label(
-                                            RichText::new(shaped.as_ref())
-                                                .size(12.0)
-                                                .color(palette.text_primary),
-                                        );
+                                        if is_user {
+                                            let shaped =
+                                                shape_multiline_for_display(&msg.content, max_cols);
+                                            ui.label(
+                                                RichText::new(shaped.as_ref())
+                                                    .size(12.0)
+                                                    .color(palette.text_primary),
+                                            );
+                                        } else {
+                                            render_clean_ai_message(
+                                                ui,
+                                                &msg.content,
+                                                palette,
+                                                lang,
+                                                max_cols,
+                                            );
+                                        }
                                     });
                                 ui.add_space(6.0);
                             }
@@ -1473,4 +1483,200 @@ fn small_action_btn(ui: &mut Ui, label: &str, fg: Color32, bg: Color32, palette:
         .corner_radius(CornerRadius::same(5))
         .min_size(Vec2::new(0.0, 22.0));
     ui.add(btn).clicked()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedLineKind {
+    Verdict(SafetyLevel),
+    Heading,
+    Bullet,
+    Paragraph,
+}
+
+/// Strips raw Markdown noise (`###`, `**`, `__`, `` ` ``, leading `* ` / `- `) into clean text
+/// so AI replies never show ugly raw Markdown or broken Arabic BiDi around asterisks.
+fn clean_markdown_line(raw: &str) -> (ParsedLineKind, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (ParsedLineKind::Paragraph, String::new());
+    }
+
+    let mut kind = ParsedLineKind::Paragraph;
+    let mut s = trimmed;
+
+    // Detect & strip Markdown headings (`# `, `## `, `### `)
+    if let Some(rest) = s
+        .strip_prefix("#### ")
+        .or_else(|| s.strip_prefix("### "))
+        .or_else(|| s.strip_prefix("## "))
+        .or_else(|| s.strip_prefix("# "))
+    {
+        kind = ParsedLineKind::Heading;
+        s = rest.trim();
+    } else if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        kind = ParsedLineKind::Bullet;
+        s = rest.trim();
+    }
+
+    // Strip inline Markdown formatting tokens (`**`, `__`, `` ` ``) cleanly without touching paths
+    let cleaned = s.replace("**", "").replace("__", "").replace('`', "");
+    let cleaned = cleaned.trim().to_string();
+
+    // Detect standalone verdict lines (e.g., `SAFE`, `SAFE TO DELETE`, `REVIEW`, `DO NOT DELETE`)
+    let upper = cleaned.to_ascii_uppercase();
+    if cleaned.len() <= 32 {
+        if upper == "SAFE"
+            || upper == "SAFE TO DELETE"
+            || cleaned == "آمن"
+            || cleaned == "آمن للحذف"
+        {
+            return (ParsedLineKind::Verdict(SafetyLevel::Safe), cleaned);
+        }
+        if upper == "REVIEW"
+            || upper == "REVIEW FIRST"
+            || upper == "CAUTION"
+            || cleaned == "مراجعة"
+            || cleaned == "حذر"
+        {
+            return (ParsedLineKind::Verdict(SafetyLevel::Caution), cleaned);
+        }
+        if upper == "DO NOT DELETE"
+            || upper == "PROTECTED"
+            || cleaned == "لا تحذف"
+            || cleaned == "محمي"
+        {
+            return (ParsedLineKind::Verdict(SafetyLevel::DoNotDelete), cleaned);
+        }
+    }
+
+    (kind, cleaned)
+}
+
+fn contains_arabic(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF))
+}
+
+/// Renders AI chat replies as crisp, structured native UI blocks (verdict pill, bold headings,
+/// tidy bullet points, zero raw Markdown symbols, and clean right-alignment for Arabic!).
+fn render_clean_ai_message(
+    ui: &mut Ui,
+    content: &str,
+    palette: &Palette,
+    lang: AppLanguage,
+    max_cols: usize,
+) {
+    let is_rtl_msg = contains_arabic(content);
+    let align = if is_rtl_msg { Align::Max } else { Align::Min };
+    let effective_cols = max_cols.saturating_sub(3).max(20);
+
+    ui.with_layout(Layout::top_down(align), |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+
+        for raw_line in content.lines() {
+            let (kind, clean) = clean_markdown_line(raw_line);
+            if clean.is_empty() {
+                continue;
+            }
+
+            match kind {
+                ParsedLineKind::Verdict(level) => {
+                    let (fg, bg, key) = match level {
+                        SafetyLevel::Safe => (
+                            palette.success,
+                            palette.success.gamma_multiply(0.16),
+                            TextKey::SafetySafe,
+                        ),
+                        SafetyLevel::Caution => (
+                            palette.warning,
+                            palette.warning.gamma_multiply(0.16),
+                            TextKey::SafetyReview,
+                        ),
+                        SafetyLevel::DoNotDelete => (
+                            palette.danger,
+                            palette.danger.gamma_multiply(0.16),
+                            TextKey::SafetyProtected,
+                        ),
+                    };
+                    Frame::NONE
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.45)))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(tr(lang, key).as_ref())
+                                    .strong()
+                                    .size(11.0)
+                                    .color(fg),
+                            );
+                        });
+                    ui.add_space(2.0);
+                }
+                ParsedLineKind::Heading => {
+                    ui.add_space(3.0);
+                    let shaped = shape_multiline_for_display(&clean, effective_cols);
+                    ui.label(
+                        RichText::new(shaped.as_ref())
+                            .strong()
+                            .size(12.2)
+                            .color(palette.accent),
+                    );
+                }
+                ParsedLineKind::Bullet => {
+                    let bullet_text = format!("• {clean}");
+                    let shaped = shape_multiline_for_display(&bullet_text, effective_cols);
+                    ui.label(
+                        RichText::new(shaped.as_ref())
+                            .size(11.9)
+                            .color(palette.text_primary),
+                    );
+                }
+                ParsedLineKind::Paragraph => {
+                    let shaped = shape_multiline_for_display(&clean, effective_cols);
+                    ui.label(
+                        RichText::new(shaped.as_ref())
+                            .size(11.9)
+                            .color(palette.text_primary),
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_markdown_line_strips_noise_and_detects_verdicts_and_headings() {
+        assert_eq!(
+            clean_markdown_line("### 1. الهوية"),
+            (ParsedLineKind::Heading, "1. الهوية".to_string())
+        );
+        assert_eq!(
+            clean_markdown_line("* **المالك:** `Steam`"),
+            (ParsedLineKind::Bullet, "المالك: Steam".to_string())
+        );
+        assert_eq!(
+            clean_markdown_line("**SAFE TO DELETE**"),
+            (
+                ParsedLineKind::Verdict(SafetyLevel::Safe),
+                "SAFE TO DELETE".to_string()
+            )
+        );
+        assert_eq!(
+            clean_markdown_line("DO NOT DELETE"),
+            (
+                ParsedLineKind::Verdict(SafetyLevel::DoNotDelete),
+                "DO NOT DELETE".to_string()
+            )
+        );
+    }
 }
