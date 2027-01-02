@@ -190,53 +190,55 @@ impl Palette {
             },
             ThemeMode::Light => Self {
                 mode,
-                bg_canvas: Color32::from_rgb(244, 246, 249),
-                bg_panel: Color32::from_rgb(255, 255, 255),
-                bg_toolbar: Color32::from_rgb(249, 250, 252),
-                bg_subbar: Color32::from_rgb(242, 245, 249),
-                bg_elevated: Color32::from_rgb(255, 255, 255),
-                bg_header: Color32::from_rgb(246, 248, 251),
-                bg_row_alt: Color32::from_rgb(249, 250, 252),
-                bg_row_hover: Color32::from_rgb(238, 242, 247),
-                bg_row_selected: Color32::from_rgb(228, 236, 244),
-                bg_input: Color32::from_rgb(255, 255, 255),
-                bg_badge: Color32::from_rgb(235, 240, 246),
+                // Warm, low-glare soft stone & muted parchment palette — zero harsh #FFFFFF glare
+                // and reduced blue-light luminance so extended browsing is genuinely easy on the eyes.
+                bg_canvas: Color32::from_rgb(218, 216, 210),
+                bg_panel: Color32::from_rgb(230, 228, 222),
+                bg_toolbar: Color32::from_rgb(224, 222, 216),
+                bg_subbar: Color32::from_rgb(215, 213, 206),
+                bg_elevated: Color32::from_rgb(235, 233, 227),
+                bg_header: Color32::from_rgb(221, 219, 213),
+                bg_row_alt: Color32::from_rgb(225, 223, 217),
+                bg_row_hover: Color32::from_rgb(214, 218, 212),
+                bg_row_selected: Color32::from_rgb(198, 215, 210),
+                bg_input: Color32::from_rgb(237, 235, 229),
+                bg_badge: Color32::from_rgb(212, 210, 203),
 
-                border_subtle: Color32::from_rgb(224, 229, 237),
-                border_strong: Color32::from_rgb(198, 206, 219),
+                border_subtle: Color32::from_rgb(196, 194, 187),
+                border_strong: Color32::from_rgb(166, 164, 156),
 
-                text_primary: Color32::from_rgb(22, 27, 36),
-                text_secondary: Color32::from_rgb(79, 89, 105),
-                text_muted: Color32::from_rgb(126, 136, 152),
-                text_compressed: Color32::from_rgb(34, 108, 178),
-                text_cloud: Color32::from_rgb(115, 126, 143),
+                text_primary: Color32::from_rgb(34, 38, 44),
+                text_secondary: Color32::from_rgb(76, 82, 92),
+                text_muted: Color32::from_rgb(112, 118, 126),
+                text_compressed: Color32::from_rgb(30, 96, 154),
+                text_cloud: Color32::from_rgb(102, 110, 122),
 
-                accent: Color32::from_rgb(15, 146, 120), // Calm BoughByte deep emerald-teal
-                accent_soft: Color32::from_rgba_unmultiplied(15, 146, 120, 22),
-                accent_btn_bg: Color32::from_rgb(17, 138, 114),
-                accent_btn_fg: Color32::from_rgb(255, 255, 255),
+                accent: Color32::from_rgb(16, 128, 106), // Calm pine-teal with crisp contrast on warm paper
+                accent_soft: Color32::from_rgba_unmultiplied(16, 128, 106, 28),
+                accent_btn_bg: Color32::from_rgb(20, 124, 104),
+                accent_btn_fg: Color32::from_rgb(240, 244, 242),
 
-                bar_inline: Color32::from_rgb(22, 158, 132),
-                bar_track: Color32::from_rgb(228, 233, 240),
+                bar_inline: Color32::from_rgb(28, 138, 116),
+                bar_track: Color32::from_rgb(206, 204, 197),
 
-                badge_mft_bg: Color32::from_rgb(209, 250, 229),
-                badge_mft_fg: Color32::from_rgb(6, 95, 70),
-                badge_mft_border: Color32::from_rgb(110, 231, 183),
-                badge_win32_bg: Color32::from_rgb(224, 242, 254),
-                badge_win32_fg: Color32::from_rgb(3, 105, 161),
-                badge_win32_border: Color32::from_rgb(125, 211, 252),
-                badge_amber_bg: Color32::from_rgb(254, 243, 199),
-                badge_amber_fg: Color32::from_rgb(146, 64, 14),
-                badge_amber_border: Color32::from_rgb(252, 211, 77),
+                badge_mft_bg: Color32::from_rgb(196, 222, 210),
+                badge_mft_fg: Color32::from_rgb(14, 86, 66),
+                badge_mft_border: Color32::from_rgb(126, 182, 160),
+                badge_win32_bg: Color32::from_rgb(198, 216, 230),
+                badge_win32_fg: Color32::from_rgb(18, 84, 130),
+                badge_win32_border: Color32::from_rgb(132, 174, 204),
+                badge_amber_bg: Color32::from_rgb(232, 218, 184),
+                badge_amber_fg: Color32::from_rgb(124, 66, 14),
+                badge_amber_border: Color32::from_rgb(194, 164, 104),
 
-                treemap_header_bg: Color32::from_rgb(232, 238, 246),
-                treemap_header_hover: Color32::from_rgb(214, 226, 240),
-                treemap_frame: Color32::from_rgb(184, 195, 212),
+                treemap_header_bg: Color32::from_rgb(212, 215, 209),
+                treemap_header_hover: Color32::from_rgb(196, 206, 202),
+                treemap_frame: Color32::from_rgb(166, 168, 162),
 
-                success: Color32::from_rgb(16, 158, 107),
-                warning: Color32::from_rgb(202, 138, 4),
-                danger: Color32::from_rgb(220, 38, 38),
-                folder_icon: Color32::from_rgb(217, 155, 38),
+                success: Color32::from_rgb(20, 130, 90),
+                warning: Color32::from_rgb(170, 112, 12),
+                danger: Color32::from_rgb(186, 48, 48),
+                folder_icon: Color32::from_rgb(184, 130, 34),
             },
         }
     }
@@ -254,14 +256,14 @@ impl Palette {
                 FileCategory::Other => Color32::from_rgb(76, 86, 104),
             },
             ThemeMode::Light => match cat {
-                FileCategory::Folder => Color32::from_rgb(56, 142, 194),
-                FileCategory::Media => Color32::from_rgb(196, 102, 168),
-                FileCategory::Archive => Color32::from_rgb(214, 152, 62),
-                FileCategory::Code => Color32::from_rgb(52, 168, 148),
-                FileCategory::Executable => Color32::from_rgb(94, 126, 206),
-                FileCategory::Document => Color32::from_rgb(74, 168, 110),
-                FileCategory::System => Color32::from_rgb(122, 134, 152),
-                FileCategory::Other => Color32::from_rgb(138, 148, 166),
+                FileCategory::Folder => Color32::from_rgb(48, 122, 166),
+                FileCategory::Media => Color32::from_rgb(166, 88, 142),
+                FileCategory::Archive => Color32::from_rgb(184, 130, 52),
+                FileCategory::Code => Color32::from_rgb(44, 142, 124),
+                FileCategory::Executable => Color32::from_rgb(80, 108, 176),
+                FileCategory::Document => Color32::from_rgb(62, 144, 94),
+                FileCategory::System => Color32::from_rgb(108, 118, 134),
+                FileCategory::Other => Color32::from_rgb(122, 130, 144),
             },
         }
     }
@@ -594,4 +596,34 @@ pub fn truncate_middle(s: &str, max_chars: usize) -> String {
 /// Formats bytes for compact tabular alignment.
 pub fn compact_tabular_font() -> FontId {
     FontId::monospace(12.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_theme_avoids_blinding_pure_white_glare() {
+        let p = Palette::for_mode(ThemeMode::Light);
+        for surface in [
+            p.bg_canvas,
+            p.bg_panel,
+            p.bg_toolbar,
+            p.bg_subbar,
+            p.bg_elevated,
+            p.bg_header,
+            p.bg_row_alt,
+            p.bg_input,
+        ] {
+            assert!(
+                surface.r() <= 240 && surface.g() <= 240 && surface.b() <= 240,
+                "light surface {surface:?} is too bright and may cause eye strain"
+            );
+            // Warm undertone cuts harsh blue-light glare
+            assert!(
+                surface.r() >= surface.b(),
+                "light surface {surface:?} should have a soft warm tone rather than cold blue glare"
+            );
+        }
+    }
 }

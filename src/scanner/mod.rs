@@ -230,6 +230,16 @@ pub fn merge_drive_trees(
     merge_drive_tree_refs(drives, &refs, elapsed_ms, is_partial)
 }
 
+/// Fast UI merge of already-scanned per-drive trees into a unified `This PC (All Disks)` root
+/// without computing unused analytics.
+pub fn merge_drive_tree_refs_fast(
+    drives: &[DriveInfo],
+    drive_trees: &[Option<&ScanTree>],
+    elapsed_ms: u64,
+) -> ScanTree {
+    merge_drive_tree_refs_ex(drives, drive_trees, elapsed_ms, false, false)
+}
+
 fn merge_drive_tree_refs(
     drives: &[DriveInfo],
     drive_trees: &[Option<&ScanTree>],

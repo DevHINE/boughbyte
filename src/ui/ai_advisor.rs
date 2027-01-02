@@ -461,7 +461,7 @@ impl AiAdvisorState {
                                 RichText::new(tr(lang, TextKey::AiCleanSafeBtn).as_ref())
                                     .strong()
                                     .size(11.6)
-                                    .color(Color32::WHITE),
+                                    .color(palette.accent_btn_fg),
                             )
                             .fill(palette.accent_btn_bg)
                             .stroke(Stroke::NONE)
@@ -622,11 +622,19 @@ impl AiAdvisorState {
                                         if is_user {
                                             let shaped =
                                                 shape_multiline_for_display(&msg.content, max_cols);
-                                            ui.label(
-                                                RichText::new(shaped.as_ref())
-                                                    .size(12.0)
-                                                    .color(palette.text_primary),
-                                            );
+                                            let user_align = if contains_arabic(&msg.content) {
+                                                Align::Max
+                                            } else {
+                                                Align::Min
+                                            };
+                                            ui.with_layout(Layout::top_down(user_align), |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.label(
+                                                    RichText::new(shaped.as_ref())
+                                                        .size(12.0)
+                                                        .color(palette.text_primary),
+                                                );
+                                            });
                                         } else {
                                             render_clean_ai_message(
                                                 ui,

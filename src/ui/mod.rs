@@ -332,6 +332,52 @@ fn drop_baseline_async(old: Option<ScanBaseline>) {
     }
 }
 
+/// Lowers current background worker priority gently so start-screen auto-sync never lags the PC.
+fn set_low_bg_thread_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+struct PresyncedEntry {
+    tree: Arc<ScanTree>,
+    outcome: Option<SyncOutcome>,
+}
+
+enum BgPresyncEvent {
+    DriveStarted {
+        drive_key: String,
+    },
+    DriveReady {
+        drive_key: String,
+        tree: Arc<ScanTree>,
+        outcome: Option<SyncOutcome>,
+    },
+    AllDisksReady {
+        tree: Arc<ScanTree>,
+        outcome: Option<SyncOutcome>,
+    },
+    CacheBytesUpdated(u64),
+    Finished,
+}
+
+struct ActiveBgPresync {
+    progress: Arc<ScanProgress>,
+    rx: Receiver<BgPresyncEvent>,
+    active_drive_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrivePresyncState {
+    Idle,
+    Syncing,
+    Ready,
+}
+
 fn is_drive_root_path(p: &Path) -> bool {
     if p.parent().is_none() {
         return true;
@@ -592,6 +638,9 @@ pub struct BoughByteApp {
     baseline: Option<ScanBaseline>,
     baseline_user_mutated: bool,
     active_scan: Option<ActiveScan>,
+    bg_presync: Option<ActiveBgPresync>,
+    presynced_drives: HashMap<String, PresyncedEntry>,
+    presynced_all_disks: Option<PresyncedEntry>,
     startup_init_rx: Option<Receiver<StartupInitData>>,
     fonts_rx: Option<Receiver<egui::FontDefinitions>>,
     local_audit_rx: Option<Receiver<(u64, SmartAuditReport)>>,
@@ -702,6 +751,9 @@ impl BoughByteApp {
             baseline: None,
             baseline_user_mutated: false,
             active_scan: None,
+            bg_presync: None,
+            presynced_drives: HashMap::new(),
+            presynced_all_disks: None,
             startup_init_rx: Some(startup_rx),
             fonts_rx: Some(fonts_rx),
             local_audit_rx: None,
@@ -955,7 +1007,9 @@ impl BoughByteApp {
                     if let Some(path) = self.pending_startup_path.take() {
                         self.start_scan_target(path);
                     } else if !self.drives.is_empty() && self.current_target.is_none() {
-                        self.start_scan_all_disks_internal(false);
+                        // Stay on the start screen so the user picks what to explore, while
+                        // gently pre-syncing drives in the background for instant opening!
+                        self.start_background_presync(ctx);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -1149,7 +1203,313 @@ impl BoughByteApp {
         self.start_scan_all_disks_internal(false);
     }
 
+    fn cancel_bg_presync(&mut self) {
+        if let Some(bg) = self.bg_presync.take() {
+            bg.progress.cancel();
+        }
+    }
+
+    fn invalidate_presynced_cache(&mut self) {
+        let old_drives = std::mem::take(&mut self.presynced_drives);
+        let old_all = self.presynced_all_disks.take();
+        if !old_drives.is_empty() || old_all.is_some() {
+            std::thread::spawn(move || {
+                drop(old_drives);
+                drop(old_all);
+            });
+        }
+    }
+
+    fn start_background_presync(&mut self, ctx: &egui::Context) {
+        if self.bg_presync.is_some()
+            || self.active_scan.is_some()
+            || self.tree.is_some()
+            || self.drives.is_empty()
+        {
+            return;
+        }
+
+        let drives = self.drives.clone();
+        let save_cache = self.settings.enable_scan_cache;
+        let progress = ScanProgress::new();
+        let progress_thread = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+
+        std::thread::spawn(move || {
+            set_low_bg_thread_priority();
+            let started = Instant::now();
+            let mut ready_trees: Vec<Option<Arc<ScanTree>>> = vec![None; drives.len()];
+            let mut all_disks_sent = false;
+
+            // Phase 1: Instant cache + USN delta warm-up across every drive & All Disks (< 150ms)
+            if save_cache {
+                for (i, drive) in drives.iter().enumerate() {
+                    if progress_thread.is_cancelled() {
+                        return;
+                    }
+                    let key = cache::cache_key_for_path(&drive.path);
+                    if let Some(cached) = cache::load_cached_scan_fast(&key)
+                        && !cached.tree.is_virtual_root
+                        && !cached.checkpoints.is_empty()
+                    {
+                        let cached_arc = Arc::new(cached.tree);
+                        if let Some((patched_opt, new_cps, outcome)) =
+                            cache::try_sync_arc_tree_usn(&cached_arc, &cached.checkpoints, false)
+                        {
+                            if progress_thread.is_cancelled() {
+                                return;
+                            }
+                            let (final_arc, needs_save) = match patched_opt {
+                                Some(patched) => (Arc::new(patched), true),
+                                None => (cached_arc, false),
+                            };
+                            ready_trees[i] = Some(Arc::clone(&final_arc));
+                            let _ = tx.send(BgPresyncEvent::DriveReady {
+                                drive_key: key.clone(),
+                                tree: Arc::clone(&final_arc),
+                                outcome: Some(outcome),
+                            });
+                            ctx_bg.request_repaint();
+                            if needs_save {
+                                let _ = cache::save_cached_scan(&key, &final_arc, &new_cps);
+                                let _ = tx.send(BgPresyncEvent::CacheBytesUpdated(
+                                    cache::cache_total_bytes(),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if !progress_thread.is_cancelled()
+                    && let Some(cached) = cache::load_cached_scan_fast(cache::ALL_DISKS_CACHE_KEY)
+                    && cached.tree.is_virtual_root
+                    && !cached.checkpoints.is_empty()
+                {
+                    let cached_arc = Arc::new(cached.tree);
+                    if let Some((patched_opt, new_cps, outcome)) =
+                        cache::try_sync_arc_tree_usn(&cached_arc, &cached.checkpoints, true)
+                    {
+                        if progress_thread.is_cancelled() {
+                            return;
+                        }
+                        let (final_arc, needs_save) = match patched_opt {
+                            Some(patched) => (Arc::new(patched), true),
+                            None => (cached_arc, false),
+                        };
+                        all_disks_sent = true;
+                        let _ = tx.send(BgPresyncEvent::AllDisksReady {
+                            tree: Arc::clone(&final_arc),
+                            outcome: Some(outcome),
+                        });
+                        ctx_bg.request_repaint();
+                        if needs_save {
+                            let _ = cache::save_cached_scan(
+                                cache::ALL_DISKS_CACHE_KEY,
+                                &final_arc,
+                                &new_cps,
+                            );
+                            let _ = tx.send(BgPresyncEvent::CacheBytesUpdated(
+                                cache::cache_total_bytes(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: Gentle one-by-one background sync for any drive without a fresh USN cache
+            for (i, drive) in drives.iter().enumerate() {
+                if ready_trees[i].is_some() {
+                    continue;
+                }
+                if progress_thread.is_cancelled() {
+                    return;
+                }
+                let key = cache::cache_key_for_path(&drive.path);
+                let _ = tx.send(BgPresyncEvent::DriveStarted {
+                    drive_key: key.clone(),
+                });
+                ctx_bg.request_repaint();
+
+                let pre_cps: Vec<_> = if save_cache {
+                    cache::query_drive_checkpoint(&drive.path)
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                if let Ok(tree) =
+                    scanner::scan_path_for_ui(&drive.path, Arc::clone(&progress_thread), false, |_| {})
+                {
+                    if progress_thread.is_cancelled() {
+                        return;
+                    }
+                    let arc = Arc::new(tree);
+                    ready_trees[i] = Some(Arc::clone(&arc));
+                    let _ = tx.send(BgPresyncEvent::DriveReady {
+                        drive_key: key.clone(),
+                        tree: Arc::clone(&arc),
+                        outcome: None,
+                    });
+                    ctx_bg.request_repaint();
+                    if save_cache {
+                        let _ = cache::save_cached_scan(&key, &arc, &pre_cps);
+                        let _ = tx.send(BgPresyncEvent::CacheBytesUpdated(
+                            cache::cache_total_bytes(),
+                        ));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+
+            // Phase 3: Assemble unified All Disks tree instantly in memory if not already ready
+            if !all_disks_sent
+                && !progress_thread.is_cancelled()
+                && ready_trees.iter().any(Option::is_some)
+            {
+                let refs: Vec<Option<&ScanTree>> =
+                    ready_trees.iter().map(|opt| opt.as_deref()).collect();
+                let merged = scanner::merge_drive_tree_refs_fast(
+                    &drives,
+                    &refs,
+                    started.elapsed().as_millis() as u64,
+                );
+                let merged_arc = Arc::new(merged);
+                let _ = tx.send(BgPresyncEvent::AllDisksReady {
+                    tree: Arc::clone(&merged_arc),
+                    outcome: None,
+                });
+                ctx_bg.request_repaint();
+                if save_cache {
+                    let cps = cache::query_all_drives_checkpoints(&drives);
+                    let _ = cache::save_cached_scan(cache::ALL_DISKS_CACHE_KEY, &merged_arc, &cps);
+                    let _ = tx.send(BgPresyncEvent::CacheBytesUpdated(
+                        cache::cache_total_bytes(),
+                    ));
+                }
+            }
+
+            let _ = tx.send(BgPresyncEvent::Finished);
+            ctx_bg.request_repaint();
+        });
+
+        self.bg_presync = Some(ActiveBgPresync {
+            progress,
+            rx,
+            active_drive_key: None,
+        });
+    }
+
+    fn poll_bg_presync(&mut self) {
+        let mut finished = false;
+        let mut ready_drives = Vec::new();
+        let mut ready_all: Option<PresyncedEntry> = None;
+        let mut next_cache_bytes: Option<u64> = None;
+
+        if let Some(ref mut bg) = self.bg_presync {
+            loop {
+                match bg.rx.try_recv() {
+                    Ok(BgPresyncEvent::DriveStarted { drive_key }) => {
+                        bg.active_drive_key = Some(drive_key);
+                    }
+                    Ok(BgPresyncEvent::DriveReady {
+                        drive_key,
+                        tree,
+                        outcome,
+                    }) => {
+                        if bg.active_drive_key.as_deref() == Some(drive_key.as_str()) {
+                            bg.active_drive_key = None;
+                        }
+                        ready_drives.push((drive_key, PresyncedEntry { tree, outcome }));
+                    }
+                    Ok(BgPresyncEvent::AllDisksReady { tree, outcome }) => {
+                        ready_all = Some(PresyncedEntry { tree, outcome });
+                    }
+                    Ok(BgPresyncEvent::CacheBytesUpdated(bytes)) => {
+                        next_cache_bytes = Some(bytes);
+                    }
+                    Ok(BgPresyncEvent::Finished) => {
+                        finished = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (key, entry) in ready_drives {
+            self.presynced_drives.insert(key, entry);
+        }
+        if let Some(entry) = ready_all {
+            self.presynced_all_disks = Some(entry);
+        }
+        if let Some(bytes) = next_cache_bytes {
+            self.cached_cache_bytes = bytes;
+        }
+        if finished {
+            self.bg_presync = None;
+        }
+    }
+
     fn start_scan_all_disks_internal(&mut self, force_full_scan: bool) {
+        // Stop any background pre-sync immediately so foreground sync gets 100% priority.
+        self.cancel_bg_presync();
+
+        if !force_full_scan
+            && let Some(entry) = self.presynced_all_disks.take()
+        {
+            self.scan_generation = self.scan_generation.wrapping_add(1);
+            if let Some(active) = self.active_scan.take() {
+                active.progress.cancel();
+            }
+            let cache_key = cache::ALL_DISKS_CACHE_KEY.to_string();
+            if self
+                .baseline
+                .as_ref()
+                .is_some_and(|b| b.target_key != cache_key)
+            {
+                drop_baseline_async(self.baseline.take());
+                self.baseline_user_mutated = false;
+            }
+            self.current_target = Some(ScanTarget::AllDisks);
+            self.pending_select_path = None;
+            if self.settings.last_scan_target.as_deref() != Some(cache::ALL_DISKS_CACHE_KEY) {
+                self.settings.last_scan_target = Some(cache::ALL_DISKS_CACHE_KEY.to_string());
+                self.mark_settings_dirty();
+            }
+            self.cache_status = match entry.outcome {
+                Some(SyncOutcome::InstantUpToDate { elapsed_ms }) => {
+                    CacheStatus::UpToDateUsn { elapsed_ms }
+                }
+                Some(SyncOutcome::DeltaPatched {
+                    changed_dirs,
+                    elapsed_ms,
+                }) => CacheStatus::SyncedUsn {
+                    changed_dirs,
+                    elapsed_ms,
+                },
+                _ => CacheStatus::None,
+            };
+            self.ai_advisor.reset_for_new_target();
+            self.apply_incoming_tree(
+                entry.tree,
+                (SortColumn::Allocated, SortDir::Desc),
+                true,
+                true,
+            );
+            self.spawn_async_baseline_if_needed(false);
+            self.ensure_local_audit_fresh();
+            self.animated_counters.reset();
+            return;
+        }
+        if force_full_scan {
+            self.presynced_all_disks = None;
+        }
         self.scan_generation = self.scan_generation.wrapping_add(1);
         let generation = self.scan_generation;
 
@@ -1368,14 +1728,67 @@ impl BoughByteApp {
         select_file: Option<PathBuf>,
         force_full_scan: bool,
     ) {
+        // Stop any background pre-sync immediately so the selected disk gets full speed!
+        self.cancel_bg_presync();
+
+        let cache_key = cache::cache_key_for_path(&scan_root);
+        if !force_full_scan
+            && let Some(entry) = self.presynced_drives.remove(&cache_key)
+        {
+            self.scan_generation = self.scan_generation.wrapping_add(1);
+            if let Some(active) = self.active_scan.take() {
+                active.progress.cancel();
+            }
+            if self
+                .baseline
+                .as_ref()
+                .is_some_and(|b| b.target_key != cache_key)
+            {
+                drop_baseline_async(self.baseline.take());
+                self.baseline_user_mutated = false;
+            }
+            self.current_target = Some(ScanTarget::Path(scan_root.clone()));
+            self.pending_select_path = select_file;
+            let target_str = scan_root.to_string_lossy().to_string();
+            if self.settings.last_scan_target.as_deref() != Some(target_str.as_str()) {
+                self.settings.last_scan_target = Some(target_str);
+                self.mark_settings_dirty();
+            }
+            self.cache_status = match entry.outcome {
+                Some(SyncOutcome::InstantUpToDate { elapsed_ms }) => {
+                    CacheStatus::UpToDateUsn { elapsed_ms }
+                }
+                Some(SyncOutcome::DeltaPatched {
+                    changed_dirs,
+                    elapsed_ms,
+                }) => CacheStatus::SyncedUsn {
+                    changed_dirs,
+                    elapsed_ms,
+                },
+                _ => CacheStatus::None,
+            };
+            self.ai_advisor.reset_for_new_target();
+            self.apply_incoming_tree(
+                entry.tree,
+                (SortColumn::Allocated, SortDir::Desc),
+                true,
+                true,
+            );
+            self.spawn_async_baseline_if_needed(false);
+            self.ensure_local_audit_fresh();
+            self.animated_counters.reset();
+            return;
+        }
+        if force_full_scan {
+            self.presynced_drives.remove(&cache_key);
+        }
+
         self.scan_generation = self.scan_generation.wrapping_add(1);
         let generation = self.scan_generation;
 
         if let Some(active) = self.active_scan.take() {
             active.progress.cancel();
         }
-
-        let cache_key = cache::cache_key_for_path(&scan_root);
         let same_root = self.tree.as_ref().is_some_and(|t| {
             !t.is_virtual_root
                 && t.root_path
@@ -1649,7 +2062,7 @@ impl BoughByteApp {
             return;
         };
         let is_rtl = self.settings.language.is_rtl();
-        let lang_instruction = self.settings.language.ai_prompt_instruction().to_string();
+        let target_lang = self.settings.language.to_ai_language();
         let existing_report = self.ai_advisor.report.clone();
         let settings = self.settings.ai.clone();
         let tree_arc = Arc::clone(tree);
@@ -1680,7 +2093,7 @@ impl BoughByteApp {
                 &dossier,
                 &tree_arc,
                 &privacy,
-                &lang_instruction,
+                target_lang,
             );
             let _ = tx.send(AiEvent::DeepAuditDone { tree_gen, result });
         });
@@ -1695,7 +2108,7 @@ impl BoughByteApp {
         };
         let settings = self.settings.ai.clone();
         let is_rtl = self.settings.language.is_rtl();
-        let lang_instruction = self.settings.language.ai_prompt_instruction().to_string();
+        let target_lang = self.settings.language.to_ai_language();
         let Some(item_ctx) = ai::analyzer::build_item_inspect_context(
             tree,
             node_id,
@@ -1724,7 +2137,7 @@ impl BoughByteApp {
         self.ai_rx = Some(rx);
         std::thread::spawn(move || {
             let result =
-                ai::client::run_ai_inspect_item(&settings, &item_ctx, &privacy, &lang_instruction);
+                ai::client::run_ai_inspect_item(&settings, &item_ctx, &privacy, target_lang);
             let _ = tx.send(AiEvent::InspectDone { result });
         });
     }
@@ -1737,7 +2150,7 @@ impl BoughByteApp {
             return;
         };
         let is_rtl = self.settings.language.is_rtl();
-        let lang_instruction = self.settings.language.ai_prompt_instruction().to_string();
+        let ui_lang = self.settings.language.to_ai_language();
         let existing_report = self.ai_advisor.report.clone();
         let settings = self.settings.ai.clone();
         let tree_arc = Arc::clone(tree);
@@ -1774,7 +2187,7 @@ impl BoughByteApp {
                 &history,
                 &question,
                 &privacy,
-                &lang_instruction,
+                ui_lang,
             );
             let _ = tx.send(AiEvent::ChatDone { result });
         });
@@ -2313,6 +2726,7 @@ impl BoughByteApp {
                 }
             }
             if removed_count > 0 {
+                self.invalidate_presynced_cache();
                 if let Some(sel) = self.tree_view.selected {
                     self.tree_view.selected_nodes.insert(sel);
                 }
@@ -2837,19 +3251,77 @@ impl BoughByteApp {
                 ui.add_space(22.0);
 
                 // Drive cards grid
+                let active_bg_key = self
+                    .bg_presync
+                    .as_ref()
+                    .and_then(|bg| bg.active_drive_key.as_deref());
                 let max_row_w = ui.available_width().min(790.0);
                 ui.allocate_ui(Vec2::new(max_row_w, 0.0), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
                         for drive in &self.drives {
-                            if drive_card(ui, drive, lang, palette) {
+                            let dkey = cache::cache_key_for_path(&drive.path);
+                            let presync_state = if self.presynced_drives.contains_key(&dkey) {
+                                DrivePresyncState::Ready
+                            } else if active_bg_key == Some(dkey.as_str()) {
+                                DrivePresyncState::Syncing
+                            } else {
+                                DrivePresyncState::Idle
+                            };
+                            if drive_card(ui, drive, lang, palette, presync_state) {
                                 scan_drive = Some(drive.path.clone());
                             }
                         }
                     });
                 });
 
-                ui.add_space(22.0);
+                // Subtle, unobtrusive background auto-sync status pill
+                if !self.drives.is_empty()
+                    && (self.bg_presync.is_some() || !self.presynced_drives.is_empty())
+                {
+                    ui.add_space(12.0);
+                    let ready_count = self.presynced_drives.len().min(self.drives.len());
+                    let total_drives = self.drives.len();
+                    let is_bg_running = self.bg_presync.is_some();
+                    Frame::NONE
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(12, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if is_bg_running {
+                                    ui.add(egui::Spinner::new().size(11.0).color(palette.accent));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({ready_count}/{total_drives})",
+                                            tr(lang, TextKey::BgSyncingStatus)
+                                        ))
+                                        .size(11.2)
+                                        .color(palette.text_secondary),
+                                    );
+                                } else {
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(8.0, 8.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot_rect.center(),
+                                        3.5,
+                                        palette.success,
+                                    );
+                                    ui.label(
+                                        RichText::new(tr(lang, TextKey::BgSyncReadyStatus).as_ref())
+                                            .size(11.2)
+                                            .color(palette.success),
+                                    );
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(20.0);
 
                 // Primary Actions Row: Scan All Disks (This PC) + Browse Folder...
                 let row_w = if !self.drives.is_empty() {
@@ -3623,6 +4095,7 @@ impl eframe::App for BoughByteApp {
         if let Some(active) = self.active_scan.take() {
             active.progress.cancel();
         }
+        self.cancel_bg_presync();
         if let Some(del) = self.active_delete.take() {
             del.handle.cancel();
         }
@@ -3632,6 +4105,8 @@ impl eframe::App for BoughByteApp {
         // Skip millions of redundant heap `free()` calls right before OS process exit so closing
         // the app is instantaneous (< 5ms) while Windows reclaims virtual memory in O(1).
         std::mem::forget(self.tree.take());
+        std::mem::forget(std::mem::take(&mut self.presynced_drives));
+        std::mem::forget(self.presynced_all_disks.take());
         std::mem::forget(self.baseline.take());
         std::mem::forget(self.ai_advisor.report.take());
         std::mem::forget(std::mem::take(&mut self.tree_view));
@@ -3645,6 +4120,7 @@ impl eframe::App for BoughByteApp {
             if let Some(ref active) = self.active_scan {
                 active.progress.cancel();
             }
+            self.cancel_bg_presync();
             if let Some(ref del) = self.active_delete {
                 del.handle.cancel();
             }
@@ -3656,6 +4132,7 @@ impl eframe::App for BoughByteApp {
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.033);
 
         self.poll_background_init(ctx);
+        self.poll_bg_presync();
         self.poll_scan();
         self.poll_delete(dt);
         self.poll_drives_refresh();
@@ -3920,6 +4397,7 @@ impl eframe::App for BoughByteApp {
             }
             ToolbarAction::ClearScanCache => match cache::clear_all_cache() {
                 Ok(removed) => {
+                    self.invalidate_presynced_cache();
                     self.cached_cache_bytes = cache::cache_total_bytes();
                     self.cache_status = CacheStatus::None;
                     let noun = if removed == 1 { "file" } else { "files" };
@@ -4448,6 +4926,7 @@ impl eframe::App for BoughByteApp {
         {
             ctx.request_repaint();
         } else if self.startup_init_rx.is_some()
+            || self.bg_presync.is_some()
             || self.fonts_rx.is_some()
             || self.local_audit_rx.is_some()
             || self.baseline_rx.is_some()
@@ -4516,7 +4995,13 @@ fn merge_ai_findings_into_report(existing: &mut Vec<AuditFinding>, ai_findings: 
     });
 }
 
-fn drive_card(ui: &mut Ui, drive: &DriveInfo, lang: AppLanguage, palette: &Palette) -> bool {
+fn drive_card(
+    ui: &mut Ui,
+    drive: &DriveInfo,
+    lang: AppLanguage,
+    palette: &Palette,
+    presync_state: DrivePresyncState,
+) -> bool {
     let size = Vec2::new(248.0, 102.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if resp.hovered() {
@@ -4603,16 +5088,34 @@ fn drive_card(ui: &mut Ui, drive: &DriveInfo, lang: AppLanguage, palette: &Palet
         palette.accent,
     );
 
+    let (footer_text, footer_col) = match presync_state {
+        DrivePresyncState::Ready => (tr(lang, TextKey::BgDriveReady), palette.success),
+        DrivePresyncState::Syncing => (tr(lang, TextKey::BgDriveSyncing), palette.accent),
+        DrivePresyncState::Idle => (
+            tr(lang, TextKey::ClickToSync),
+            if resp.hovered() {
+                palette.accent
+            } else {
+                palette.text_muted
+            },
+        ),
+    };
+    let footer_left = if presync_state == DrivePresyncState::Ready {
+        ui.painter().circle_filled(
+            Pos2::new(rect.left() + 18.0, rect.bottom() - 15.0),
+            3.3,
+            palette.success,
+        );
+        rect.left() + 26.0
+    } else {
+        rect.left() + 14.0
+    };
     ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.bottom() - 15.0),
+        Pos2::new(footer_left, rect.bottom() - 15.0),
         egui::Align2::LEFT_CENTER,
-        tr(lang, TextKey::ClickToSync).as_ref(),
+        footer_text.as_ref(),
         egui::FontId::proportional(11.0),
-        if resp.hovered() {
-            palette.accent
-        } else {
-            palette.text_muted
-        },
+        footer_col,
     );
 
     resp.on_hover_text(tr(lang, TextKey::ClickToSync).as_ref())

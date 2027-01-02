@@ -66,39 +66,8 @@ impl AppLanguage {
         matches!(self, AppLanguage::Ar)
     }
 
-    pub fn ai_prompt_instruction(self) -> &'static str {
-        match self {
-            AppLanguage::En => {
-                "Respond clearly and concisely in English. Keep exact Windows file paths verbatim."
-            }
-            AppLanguage::Ar => {
-                "Respond clearly in natural Arabic (العربية). Keep exact Windows file paths, folder names, extensions, and driver names in their original Latin form."
-            }
-            AppLanguage::Es => {
-                "Respond clearly and concisely in Spanish (Español). Keep exact Windows file paths verbatim."
-            }
-            AppLanguage::Fr => {
-                "Respond clearly and concisely in French (Français). Keep exact Windows file paths verbatim."
-            }
-            AppLanguage::De => {
-                "Respond clearly and concisely in German (Deutsch). Keep exact Windows file paths verbatim."
-            }
-            AppLanguage::Tr => {
-                "Respond clearly and concisely in Turkish (Türkçe). Keep exact Windows file paths verbatim."
-            }
-            AppLanguage::Ru => {
-                "Respond clearly and concisely in Russian (Русский). Keep exact Windows file paths verbatim."
-            }
-            AppLanguage::Zh => {
-                "Respond clearly and concisely in Simplified Chinese (简体中文). Keep exact Windows file paths verbatim."
-            }
-            AppLanguage::Ja => {
-                "Respond clearly and concisely in Japanese (日本語). Keep exact Windows file paths verbatim."
-            }
-            AppLanguage::Ko => {
-                "Respond clearly and concisely in Korean (한국어). Keep exact Windows file paths verbatim."
-            }
-        }
+    pub fn to_ai_language(self) -> boughbyte::ai::AiLanguage {
+        boughbyte::ai::AiLanguage::from_code(self.code())
     }
 }
 
@@ -312,6 +281,12 @@ pub enum TextKey {
     DeleteSkip,
     DeleteDoForAll,
     DeleteWaitingAdmin,
+
+    // Start Screen Lightweight Background Auto-Sync
+    BgSyncingStatus,
+    BgSyncReadyStatus,
+    BgDriveReady,
+    BgDriveSyncing,
 }
 
 /// Returns the raw localized string (unshaped) for `lang` and `key`.
@@ -519,6 +494,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (En, DeleteSkip) => "Skip",
         (En, DeleteDoForAll) => "Do this for all current items (Allow all)",
         (En, DeleteWaitingAdmin) => "Waiting for Windows permission...",
+        (En, BgSyncingStatus) => "Syncing drives quietly in background",
+        (En, BgSyncReadyStatus) => "Drives ready — click any drive for instant open",
+        (En, BgDriveReady) => "Ready • Instant open",
+        (En, BgDriveSyncing) => "Syncing in background...",
 
         // ── ARABIC (العربية) ──
         (Ar, AllDisks) => "كل الأقراص",
@@ -714,6 +693,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ar, DeleteSkip) => "تخطي",
         (Ar, DeleteDoForAll) => "تطبيق على الكل (سماح للكل)",
         (Ar, DeleteWaitingAdmin) => "بانتظار موافقة ويندوز...",
+        (Ar, BgSyncingStatus) => "مزامنة خفيفة للأقراص في الخلفية",
+        (Ar, BgSyncReadyStatus) => "الأقراص جاهزة — اضغط على أي قرص للفتح الفوري",
+        (Ar, BgDriveReady) => "جاهز • فتح فوري",
+        (Ar, BgDriveSyncing) => "مزامنة خفيفة في الخلفية...",
 
         // ── SPANISH (Español) ──
         (Es, AllDisks) => "Todos",
@@ -915,6 +898,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Es, DeleteSkip) => "Omitir",
         (Es, DeleteDoForAll) => "Hacer esto para todos los elementos",
         (Es, DeleteWaitingAdmin) => "Esperando permiso de Windows...",
+        (Es, BgSyncingStatus) => "Sincronizando discos suavemente en segundo plano",
+        (Es, BgSyncReadyStatus) => "Discos listos — haz clic para abrir al instante",
+        (Es, BgDriveReady) => "Listo • Apertura rápida",
+        (Es, BgDriveSyncing) => "Sincronizando en segundo plano...",
 
         // ── FRENCH (Français) ──
         (Fr, AllDisks) => "Tous disques",
@@ -1110,6 +1097,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Fr, DeleteSkip) => "Ignorer",
         (Fr, DeleteDoForAll) => "Appliquer à tous les éléments",
         (Fr, DeleteWaitingAdmin) => "En attente de l'autorisation Windows...",
+        (Fr, BgSyncingStatus) => "Synchronisation légère en arrière-plan",
+        (Fr, BgSyncReadyStatus) => "Disques prêts — cliquez pour ouvrir instantanément",
+        (Fr, BgDriveReady) => "Prêt • Ouverture rapide",
+        (Fr, BgDriveSyncing) => "Synchronisation en arrière-plan...",
 
         // ── GERMAN (Deutsch) ──
         (De, AllDisks) => "Alle Laufw.",
@@ -1305,6 +1296,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (De, DeleteSkip) => "Überspringen",
         (De, DeleteDoForAll) => "Für alle aktuellen Elemente ausführen",
         (De, DeleteWaitingAdmin) => "Warte auf Windows-Freigabe...",
+        (De, BgSyncingStatus) => "Laufwerke werden leise im Hintergrund synchronisiert",
+        (De, BgSyncReadyStatus) => "Laufwerke bereit — sofort öffnen per Klick",
+        (De, BgDriveReady) => "Bereit • Sofort öffnen",
+        (De, BgDriveSyncing) => "Synchronisiert im Hintergrund...",
 
         // ── TURKISH (Türkçe) ──
         (Tr, AllDisks) => "Tüm Diskler",
@@ -1502,6 +1497,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Tr, DeleteSkip) => "Atla",
         (Tr, DeleteDoForAll) => "Tüm öğeler için uygula",
         (Tr, DeleteWaitingAdmin) => "Windows izni bekleniyor...",
+        (Tr, BgSyncingStatus) => "Diskler arka planda hafifçe senkronize ediliyor",
+        (Tr, BgSyncReadyStatus) => "Diskler hazır — anında açmak için tıklayın",
+        (Tr, BgDriveReady) => "Hazır • Hızlı açılış",
+        (Tr, BgDriveSyncing) => "Arka planda senkronize ediliyor...",
 
         // ── RUSSIAN (Русский) ──
         (Ru, AllDisks) => "Все диски",
@@ -1697,6 +1696,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ru, DeleteSkip) => "Пропустить",
         (Ru, DeleteDoForAll) => "Применить ко всем элементам",
         (Ru, DeleteWaitingAdmin) => "Ожидание разрешения Windows...",
+        (Ru, BgSyncingStatus) => "Тихая фоновая синхронизация дисков",
+        (Ru, BgSyncReadyStatus) => "Диски готовы — нажмите для мгновенного открытия",
+        (Ru, BgDriveReady) => "Готово • Быстрое открытие",
+        (Ru, BgDriveSyncing) => "Синхронизация в фоне...",
 
         // ── SIMPLIFIED CHINESE (中文) ──
         (Zh, AllDisks) => "所有磁盘",
@@ -1884,6 +1887,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Zh, DeleteSkip) => "跳过",
         (Zh, DeleteDoForAll) => "对所有当前项目执行此操作（全部允许）",
         (Zh, DeleteWaitingAdmin) => "正在等待 Windows 权限...",
+        (Zh, BgSyncingStatus) => "正在后台轻量同步磁盘",
+        (Zh, BgSyncReadyStatus) => "磁盘已就绪 — 点击即可快速打开",
+        (Zh, BgDriveReady) => "已就绪 • 秒开",
+        (Zh, BgDriveSyncing) => "后台同步中...",
 
         // ── JAPANESE (日本語) ──
         (Ja, AllDisks) => "全ドライブ",
@@ -2077,6 +2084,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ja, DeleteSkip) => "スキップ",
         (Ja, DeleteDoForAll) => "現在のすべての項目に適用する",
         (Ja, DeleteWaitingAdmin) => "Windowsの許可を待機中...",
+        (Ja, BgSyncingStatus) => "バックグラウンドで軽量同期中",
+        (Ja, BgSyncReadyStatus) => "ドライブ準備完了 — クリックして即座に開く",
+        (Ja, BgDriveReady) => "準備完了 • 高速起動",
+        (Ja, BgDriveSyncing) => "バックグラウンド同期中...",
 
         // ── KOREAN (한국어) ──
         (Ko, AllDisks) => "전체 디스크",
@@ -2270,6 +2281,10 @@ pub fn raw_str(lang: AppLanguage, key: TextKey) -> &'static str {
         (Ko, DeleteSkip) => "건너뛰기",
         (Ko, DeleteDoForAll) => "현재 모든 항목에 적용 (모두 허용)",
         (Ko, DeleteWaitingAdmin) => "Windows 권한 대기 중...",
+        (Ko, BgSyncingStatus) => "백그라운드에서 가볍게 동기화 중",
+        (Ko, BgSyncReadyStatus) => "드라이브 준비 완료 — 클릭하여 즉시 열기",
+        (Ko, BgDriveReady) => "준비 완료 • 즉시 열기",
+        (Ko, BgDriveSyncing) => "백그라운드 동기화 중...",
     }
 }
 
@@ -2319,7 +2334,9 @@ mod tests {
         ];
         for lang in AppLanguage::ALL {
             assert!(!lang.native_name().is_empty());
-            assert!(!lang.ai_prompt_instruction().is_empty());
+            let ai_lang = lang.to_ai_language();
+            assert!(!ai_lang.system_rule().is_empty());
+            assert!(!ai_lang.native_user_reminder().is_empty());
             for key in sample_keys {
                 let s = raw_str(lang, key);
                 assert!(

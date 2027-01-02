@@ -1,7 +1,7 @@
 use crate::ai::analyzer::{ItemInspectContext, apply_safety_guardrail, format_item_prompt_context};
 use crate::ai::{
-    AiProvider, AiSettings, AuditFinding, ChatMessage, ChatRole, FindingCategory, FindingSource,
-    PathPrivacyMap, SafetyLevel,
+    AiLanguage, AiProvider, AiSettings, AuditFinding, ChatMessage, ChatRole, FindingCategory,
+    FindingSource, PathPrivacyMap, SafetyLevel,
 };
 use crate::model::ScanTree;
 use serde::Deserialize;
@@ -627,16 +627,61 @@ pub fn test_provider_connection(settings: &AiSettings) -> Result<ConnectionTestR
     })
 }
 
+/// Runs a fast 1-shot rewrite strictly into `target_lang` whenever a free/small LLM drifts
+/// into another language despite the system & user reminders.
+fn enforce_reply_language(
+    settings: &AiSettings,
+    raw_reply: String,
+    model_used: String,
+    target_lang: AiLanguage,
+    max_tokens: u32,
+) -> (String, String) {
+    if AiLanguage::reply_matches_language(&raw_reply, target_lang) {
+        return (raw_reply, model_used);
+    }
+
+    let rewrite_sys = format!(
+        "{}\n\
+         You are a precise translator and editor. Rewrite the user's message strictly into {} ONLY.\n\
+         RULES:\n\
+         - Preserve the exact meaning, verdict tag (SAFE / REVIEW / DO NOT DELETE if present on Line 1), Windows file paths, folder/app names, and concise bullet structure.\n\
+         - NO raw Markdown (no ###, **, __, or backticks).\n\
+         - Output ONLY the rewritten text in {}, nothing else.",
+        target_lang.system_rule(),
+        target_lang.english_name(),
+        target_lang.english_name()
+    );
+    let rewrite_user = format!(
+        "{raw_reply}\n\n{}",
+        target_lang.native_user_reminder()
+    );
+    let msgs = vec![
+        json!({"role": "system", "content": rewrite_sys}),
+        json!({"role": "user", "content": rewrite_user}),
+    ];
+
+    if let Ok((rewritten, rewrite_model)) =
+        call_openai_compatible_chat(settings, &msgs, max_tokens, 0.1)
+        && !rewritten.trim().is_empty()
+        && AiLanguage::reply_matches_language(&rewritten, target_lang)
+    {
+        return (rewritten, rewrite_model);
+    }
+
+    (raw_reply, model_used)
+}
+
 /// Runs a Deep Dependency-Aware AI Disk Audit over the full-device dossier!
 pub fn run_ai_deep_audit(
     settings: &AiSettings,
     dossier: &str,
     tree: &ScanTree,
     privacy: &PathPrivacyMap,
-    language_instruction: &str,
+    target_lang: AiLanguage,
 ) -> Result<AiAuditResult, String> {
     let system_prompt = format!(
-        "You are BoughByte AI, a senior Windows 10/11 storage, software-dependency, gaming, and hardware driver specialist.\n\
+        "{}\n\n\
+         You are BoughByte AI, a senior Windows 10/11 storage, software-dependency, gaming, and hardware driver specialist.\n\
          Analyze the user's Windows disk & Registry snapshot deeply and identify up to 14 high-value findings:\n\
          1. SAFE items with ZERO impact (driver installer caches, temp/shader caches, crash dumps, old installers, rebuildable dev caches, browser/app caches).\n\
          2. UNINSTALLED APP LEFTOVERS: Heavy AppData/ProgramData folders marked [NOT-in-registry] that belong to apps/games no longer installed.\n\
@@ -644,33 +689,77 @@ pub fn run_ai_deep_audit(
          4. DEPENDENCY & LINKED-FILE WARNINGS: If a folder is linked to another installed app, game, or driver, list those dependencies in `related_paths` and explain the exact `impact`.\n\
          5. DRIVERS & SYSTEM CORE: Identify GPU/hardware drivers, unknown AppData/ProgramData directories, AI model weights, WSL/Docker disks, and mark Windows OS core / active DriverStore as `do_not_delete`.\n\n\
          STRICT SAFETY RULE: NEVER mark System32, WinSxS, active DriverStore\\FileRepository, Program Files roots, or user profile roots as `safe`.\n\
-         {language_instruction}\n\n\
+         ALL human-readable JSON values (`summary`, `title`, `app_status`, `reason`, `impact`, `action_hint`) MUST be written strictly in {}.\n\n\
          Return ONLY valid JSON matching this schema:\n\
          {{\n\
-           \"summary\": \"2-3 sentence executive summary of space usage, biggest safe wins, and unused games/apps\",\n\
+           \"summary\": \"2-3 sentence executive summary in {}\",\n\
            \"findings\": [\n\
              {{\n\
-               \"title\": \"Short clear title\",\n\
+               \"title\": \"Short clear title in {}\",\n\
                \"path\": \"EXACT path copied verbatim from the snapshot\",\n\
                \"category\": \"temp_cache | driver_leftover | unused_old | build_artifact | installer_archive | game_media | appdata_leftover | orphan_leftover | ai_weights_vm | system_protected | other\",\n\
                \"safety\": \"safe | caution | do_not_delete\",\n\
-               \"app_status\": \"Short tag like: Safe Cache, Unused Game, Uninstalled Leftover, Driver Leftover, Linked Component, Protected OS\",\n\
-               \"reason\": \"What program, game, or driver owns this and why it matters\",\n\
-               \"impact\": \"1 short sentence: exact consequence if deleted\",\n\
-               \"related_paths\": [\"Optional linked folder/app name if connected to another component\"],\n\
-               \"action_hint\": \"Short next step\"\n\
+               \"app_status\": \"Short tag in {}\",\n\
+               \"reason\": \"What owns this and why it matters (in {})\",\n\
+               \"impact\": \"1 short sentence: exact consequence if deleted (in {})\",\n\
+               \"related_paths\": [\"Optional linked folder/app name\"],\n\
+               \"action_hint\": \"Short next step in {}\"\n\
              }}\n\
            ]\n\
-         }}"
+         }}",
+        target_lang.system_rule(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+        target_lang.english_name(),
     );
 
+    let user_content = format!("{dossier}\n\n{}", target_lang.native_audit_reminder());
     let msgs = vec![
         json!({"role": "system", "content": system_prompt}),
-        json!({"role": "user", "content": dossier}),
+        json!({"role": "user", "content": user_content}),
     ];
 
-    let (raw_text, model_used) = call_openai_compatible_chat(settings, &msgs, 2400, 0.2)?;
-    let parsed = parse_ai_audit_response(&raw_text, tree, privacy);
+    let (raw_text, mut model_used) = call_openai_compatible_chat(settings, &msgs, 2400, 0.2)?;
+    let mut parsed = parse_ai_audit_response(&raw_text, tree, privacy);
+
+    // Language verification on parsed audit text; if the model drifted into another language,
+    // do a clean 1-shot JSON translation pass preserving exact paths & enum values.
+    let mut sample_text = parsed.0.clone();
+    for f in parsed.1.iter().take(4) {
+        sample_text.push(' ');
+        sample_text.push_str(&f.title);
+        sample_text.push(' ');
+        sample_text.push_str(&f.reason);
+    }
+    if !sample_text.trim().is_empty() && !AiLanguage::reply_matches_language(&sample_text, target_lang)
+        && let Some(json_slice) = extract_json_object_slice(&raw_text)
+    {
+        let translate_sys = format!(
+            "{}\n\
+             Translate ONLY the human-readable string values (`summary`, `title`, `app_status`, `reason`, `impact`, `action_hint`) of the given JSON into {} ONLY.\n\
+             Keep JSON structure, keys, `path`, `category`, `safety`, and `related_paths` EXACTLY unchanged. Return ONLY valid JSON.",
+            target_lang.system_rule(),
+            target_lang.english_name()
+        );
+        let translate_msgs = vec![
+            json!({"role": "system", "content": translate_sys}),
+            json!({"role": "user", "content": format!("{json_slice}\n\n{}", target_lang.native_audit_reminder())}),
+        ];
+        if let Ok((fixed_raw, fixed_model)) =
+            call_openai_compatible_chat(settings, &translate_msgs, 2400, 0.1)
+        {
+            let reparsed = parse_ai_audit_response(&fixed_raw, tree, privacy);
+            if !reparsed.1.is_empty() || !reparsed.0.is_empty() {
+                parsed = reparsed;
+                model_used = fixed_model;
+            }
+        }
+    }
+
     Ok(AiAuditResult {
         summary: parsed.0,
         findings: parsed.1,
@@ -680,7 +769,8 @@ pub fn run_ai_deep_audit(
 
 /// Builds a crisp, structured instant local fallback answer for `run_ai_inspect_item`
 /// when the free cloud AI is temporarily cooling down, so the user still gets immediate clarity.
-fn build_local_inspect_fallback(item: &ItemInspectContext, is_arabic: bool) -> String {
+fn build_local_inspect_fallback(item: &ItemInspectContext, target_lang: AiLanguage) -> String {
+    let is_arabic = target_lang == AiLanguage::Ar;
     let verdict = if item.protected_warning.is_some() {
         "DO NOT DELETE"
     } else if item
@@ -697,7 +787,14 @@ fn build_local_inspect_fallback(item: &ItemInspectContext, is_arabic: bool) -> S
     lines.push(verdict.to_string());
 
     if let Some(ref warn) = item.protected_warning {
-        lines.push(format!("- {warn}"));
+        if is_arabic {
+            lines.push(
+                "- مسار نظام أو درايفر أساسي محمي في ويندوز — لا تحذفه يدوياً حتى لا يتأثر استقرار النظام."
+                    .to_string(),
+            );
+        } else {
+            lines.push(format!("- {warn}"));
+        }
     } else if let Some(ref hint) = item.local_hint {
         let clean_hint = hint
             .trim_start_matches("[SAFE]")
@@ -743,41 +840,56 @@ pub fn run_ai_inspect_item(
     settings: &AiSettings,
     item: &ItemInspectContext,
     privacy: &PathPrivacyMap,
-    language_instruction: &str,
+    target_lang: AiLanguage,
 ) -> Result<AiInspectResult, String> {
     let item_text = format_item_prompt_context(item, privacy);
-    let is_arabic = language_instruction.contains("Arabic");
 
     let system_prompt = format!(
-        "You are BoughByte AI, a concise Windows storage & software advisor.\n\
-         Explain the selected item in a super clean, simple, easy-to-read format.\n\
+        "{}\n\n\
+         You are BoughByte AI, a concise Windows storage & software advisor.\n\
+         Explain the selected item in a super clean, simple, easy-to-read format strictly in {}.\n\
          STRICT STYLE RULES:\n\
          - NO robotic intros (NEVER say 'As a researcher...', 'Here is the breakdown...').\n\
          - NO raw markdown symbols (NEVER write ###, **, __, `, or numbered section headers).\n\
          - Keep the entire reply SHORT (4 to 5 crisp lines max!).\n\
-         - Stay naturally in ONE language (keep only actual file/app names like Steam or crashes in English).\n\
+         - Write ALL explanation text in {} ONLY (keep only actual Windows file/app names like Steam or crashes as-is).\n\
          EXACT FORMAT:\n\
          Line 1: ONLY one verdict tag: SAFE  or  REVIEW  or  DO NOT DELETE\n\
-         Line 2: - What it is (1 short clear sentence)\n\
-         Line 3: - Impact if deleted (1 short clear sentence; mention linked app/saves only if relevant)\n\
-         Line 4: - Best action (1 short practical recommendation)\n\
-         {language_instruction}"
+         Line 2: - What it is (1 short clear sentence in {})\n\
+         Line 3: - Impact if deleted (1 short clear sentence in {}; mention linked app/saves only if relevant)\n\
+         Line 4: - Best action (1 short practical recommendation in {})",
+        target_lang.system_rule(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+        target_lang.english_name(),
+    );
+
+    let user_msg = format!(
+        "{}\n{item_text}\n\n{}",
+        target_lang.inspect_user_prefix(),
+        target_lang.native_user_reminder()
     );
 
     let msgs = vec![
         json!({"role": "system", "content": system_prompt}),
-        json!({"role": "user", "content": format!("Analyze this item:\n{item_text}")}),
+        json!({"role": "user", "content": user_msg}),
     ];
 
-    match call_openai_compatible_chat(settings, &msgs, 420, 0.2) {
-        Ok((raw, model_used)) => Ok(AiInspectResult {
-            answer: privacy.restore(&raw),
-            model_used,
-        }),
+    match call_openai_compatible_chat(settings, &msgs, 420, 0.15) {
+        Ok((raw, model_used)) => {
+            let (checked, final_model) =
+                enforce_reply_language(settings, raw, model_used, target_lang, 420);
+            Ok(AiInspectResult {
+                answer: privacy.restore(&checked),
+                model_used: final_model,
+            })
+        }
         Err(err) if err.contains("cooling down") || err.contains("temporarily busy") => {
             // Even if free cloud AI is cooling down, return a crisp instant local answer!
             Ok(AiInspectResult {
-                answer: build_local_inspect_fallback(item, is_arabic),
+                answer: build_local_inspect_fallback(item, target_lang),
                 model_used: "Instant Local Analysis".to_string(),
             })
         }
@@ -792,38 +904,59 @@ pub fn run_ai_chat(
     history: &[ChatMessage],
     user_question: &str,
     privacy: &PathPrivacyMap,
-    language_instruction: &str,
+    ui_lang: AiLanguage,
 ) -> Result<AiChatResult, String> {
+    let target_lang = AiLanguage::resolve_for_chat(ui_lang, user_question);
+
     let system_prompt = format!(
-        "You are BoughByte AI, a clean, friendly Windows disk cleanup assistant.\n\
-         Answer directly using the ACTUAL paths, sizes, games, installed apps, and ages below.\n\
+        "{}\n\n\
+         You are BoughByte AI, a clean, friendly Windows disk cleanup assistant.\n\
+         Answer directly in {} ONLY using the ACTUAL paths, sizes, games, installed apps, and ages below.\n\
          STRICT STYLE RULES:\n\
          - Be very short, clear, and easy to scan (max 5-7 concise lines).\n\
          - NO raw markdown clutter (NO ### headers, NO **bold** stars, NO backticks, NO tables).\n\
          - NO robotic intros or outros.\n\
          - Use simple `- ` lines: Item name (Size) — short reason + safe or keep.\n\
          - Mention linked apps/saves/drivers briefly when relevant.\n\
-         {language_instruction}\n\n\
-         {dossier}"
+         - NEVER switch to any other language; reply 100% in {}.\n\n\
+         {dossier}",
+        target_lang.system_rule(),
+        target_lang.english_name(),
+        target_lang.english_name(),
     );
 
     let mut msgs: Vec<Value> = Vec::with_capacity(history.len().min(8) + 2);
     msgs.push(json!({"role": "system", "content": system_prompt}));
 
+    // Skip prior assistant turns written in a mismatched language so they don't pull the model
+    // back into the wrong language after switching languages!
     let start = history.len().saturating_sub(8);
     for m in &history[start..] {
+        if m.role == ChatRole::Assistant
+            && !AiLanguage::reply_matches_language(&m.content, target_lang)
+        {
+            continue;
+        }
         let role = match m.role {
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
         };
         msgs.push(json!({"role": role, "content": privacy.redact(&m.content)}));
     }
-    msgs.push(json!({"role": "user", "content": privacy.redact(user_question)}));
 
-    let (raw, model_used) = call_openai_compatible_chat(settings, &msgs, 700, 0.25)?;
+    let anchored_question = format!(
+        "{}\n\n{}",
+        privacy.redact(user_question),
+        target_lang.native_user_reminder()
+    );
+    msgs.push(json!({"role": "user", "content": anchored_question}));
+
+    let (raw, model_used) = call_openai_compatible_chat(settings, &msgs, 700, 0.2)?;
+    let (checked, final_model) =
+        enforce_reply_language(settings, raw, model_used, target_lang, 700);
     Ok(AiChatResult {
-        reply: privacy.restore(&raw),
-        model_used,
+        reply: privacy.restore(&checked),
+        model_used: final_model,
     })
 }
 
